@@ -14,15 +14,18 @@ from lasrc.results import SurfaceReflectanceResult
 __all__ = [
     "AERO_FILL",
     "ALGORITHM_VERSION",
+    "BT_FILL_VALUE",
     "SR_FILL_VALUE",
     "PyAuxiliaryData",
     "PyLookupTables",
+    "encode_brightness_temperature",
     "process_sentinel_surface_reflectance",
     "process_surface_reflectance",
 ]
 
 ALGORITHM_VERSION: Final[str]
 SR_FILL_VALUE: Final[int]
+BT_FILL_VALUE: Final[int]
 AERO_FILL: Final[int]
 
 @final
@@ -103,3 +106,7 @@ def process_sentinel_surface_reflectance(
     utm_zone: int,
     num_threads: int | None = None,
 ) -> SurfaceReflectanceResult: ...
+def encode_brightness_temperature(
+    bt: NDArray[np.float32],
+    qa_band: NDArray[np.uint16],
+) -> NDArray[np.uint16]: ...

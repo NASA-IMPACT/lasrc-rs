@@ -34,6 +34,34 @@ with an additional version indicator for modifications of this fork.
 
 -
 
+## [0.1.2]
+
+Release Date: December 1, 2026
+
+**Algorithm version:** 3.5.1.0 (unchanged)
+
+Validation: Landsat 8 scene `LC08_L1TP_184033_20260103_20260107_02_T1` compared with C LaSRC
+v3.5.1.0. `toa_band9`, `bt_band10` and `bt_band11` match on every pixel; every surface reflectance
+pixel changed by this release matches C.
+
+### Added
+
+- Landsat output writes the brightness temperature bands, `bt_band10` and `bt_band11`, which were
+  computed but not written
+- `lasrc.BT_FILL_VALUE`, the brightness temperature fill value
+
+### Changed
+
+- Landsat cirrus band output is named `toa_band9`, matching C LaSRC; it holds TOA reflectance
+  corrected for solar zenith
+
+### Fixed
+
+- Landsat brightness temperature matches C LaSRC v3.5.1.0: thermal scale factor `1/0.00341802`,
+  Level-1 QA fill, clamping to 150-350 K, and C's float/double arithmetic
+- Surface reflectance encoding matches C LaSRC's `convert_output`: saturated values encode to
+  65454 and exact 0.0 is fill
+
 ## [0.1.1]
 
 Release Date: November 24, 2026
@@ -63,5 +91,6 @@ with releases from the upstream.
   [#17](https://github.com/NASA-IMPACT/espa-surface-reflectance/pull/17)
 
 [Unreleased]: https://github.com/NASA-IMPACT/lasrc-rs/commits/main
+[0.1.2]: https://github.com/NASA-IMPACT/lasrc-rs/releases/tag/v0.1.2
 [0.1.1]: https://github.com/NASA-IMPACT/lasrc-rs/releases/tag/v0.1.1
 [v3.5.1.0]: https://github.com/NASA-IMPACT/espa-surface-reflectance/tree/v3.5.1.0

@@ -3,6 +3,14 @@
 /// Algorithm version, `{upstream}.{fork_rev}` (see VERSIONING.md)
 pub const ALGORITHM_VERSION: &str = "3.5.1.0";
 
+// Output fill values
+/// Surface and TOA reflectance fill.
+pub const SR_FILL_VALUE: u16 = 0;
+/// Brightness temperature fill.
+pub const BT_FILL_VALUE: u16 = 0;
+/// Aerosol fill (C's FILL_VALUE_AERO).
+pub const AERO_FILL: i16 = -9999;
+
 // Angle conversions
 pub const DEG2RAD: f64 = 0.017453293;
 pub const RAD2DEG: f64 = 57.29577951;
@@ -83,14 +91,10 @@ pub const MULT_FACTOR_REFL: f64 = 36363.636363636;
 pub const BAND_OFFSET_REFL: f64 = 0.20;
 pub const SCALE_FACTOR_TH: f64 = 0.00341802;
 pub const OFFSET_TH: f64 = 149.0;
-pub const MULT_FACTOR_TH: f64 = 292.668;
+pub const MULT_FACTOR_TH: f64 = 1.0 / SCALE_FACTOR_TH;
 pub const BAND_OFFSET_TH: f64 = 149.0;
 pub const SCALE_FACTOR_AERO: f64 = 0.001;
 pub const MULT_FACTOR_AERO: f64 = 1000.0;
-pub const AERO_FILL: i16 = -9999;
-
-// Fill/nodata value written into output SR and BT bands for fill pixels.
-pub const SR_FILL_VALUE: u16 = 0;
 
 // AOT values at 550nm (22 values)
 pub const AOT550NM: [f64; NAOT_VALS] = [
