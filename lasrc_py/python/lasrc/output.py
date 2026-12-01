@@ -1,7 +1,7 @@
 """Output writers for surface reflectance products.
 
 Three formats are supported, all driven by the same in-memory ``result`` dict
-(keys: sr_bands, aerosol, qa) and the sensor configuration:
+(keys: sr_bands, bt_bands, aerosol, qa) and the sensor configuration:
 
   - ESPA internal format : one ENVI file per band (flat binary ``.img`` plus a
     text ``.hdr`` sidecar), georeferenced. This is the real ESPA product format.
@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import rasterio
 
-from lasrc.lasrc import AERO_FILL, SR_FILL_VALUE
+from lasrc.lasrc import AERO_FILL, BT_FILL_VALUE, SR_FILL_VALUE
 from lasrc.results import SurfaceReflectanceResult
 from lasrc.sensors import SensorConfig
 
@@ -45,6 +45,14 @@ def _write_band(
         dst.write(data, 1)
 
 
+def _uint16_bands(result: SurfaceReflectanceResult, sensor_config: SensorConfig):
+    """(name, band, fill) for the reflectance bands, then any thermal bands."""
+    for name, band in zip(sensor_config["refl_band_names"], result["sr_bands"]):
+        yield name, band, SR_FILL_VALUE
+    for name, band in zip(sensor_config["thm_band_names"], result.get("bt_bands", [])):
+        yield name, band, BT_FILL_VALUE
+
+
 def write_espa_output(
     output_dir: str | Path,
     result: SurfaceReflectanceResult,
@@ -55,7 +63,7 @@ def write_espa_output(
 ) -> None:
     """Write output in ESPA internal format: one ENVI band per file.
 
-    Each surface reflectance band, the aerosol band, and the aerosol QA band
+    Each reflectance and brightness temperature band, the aerosol band, and the aerosol QA band
     are written as separate ENVI files (flat binary ``.img`` with a ``.hdr``
     header), georeferenced via ``crs`` and ``transform``.
 
@@ -66,15 +74,14 @@ def write_espa_output(
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{product_id}_" if product_id else ""
 
-    for i, name in enumerate(sensor_config["refl_band_names"]):
-        band = result["sr_bands"][i].astype(np.uint16)
+    for name, band, fill in _uint16_bands(result, sensor_config):
         _write_band(
             output_dir / f"{prefix}{name}.img",
-            band,
+            band.astype(np.uint16),
             crs,
             transform,
             driver="ENVI",
-            nodata=SR_FILL_VALUE,
+            nodata=fill,
         )
 
     _write_band(
@@ -120,15 +127,14 @@ def write_cog_output(
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{product_id}_" if product_id else ""
 
-    for i, name in enumerate(sensor_config["refl_band_names"]):
-        band = result["sr_bands"][i].astype(np.uint16)
+    for name, band, fill in _uint16_bands(result, sensor_config):
         _write_band(
             output_dir / f"{prefix}{name}.tif",
-            band,
+            band.astype(np.uint16),
             crs,
             transform,
             driver="GTiff",
-            nodata=SR_FILL_VALUE,
+            nodata=fill,
             **_COG_CREATION_OPTS,
         )
 
@@ -162,10 +168,8 @@ def write_numpy(
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{product_id}_" if product_id else ""
 
-    for i, name in enumerate(sensor_config["refl_band_names"]):
-        result["sr_bands"][i].astype(np.uint16).tofile(
-            output_dir / f"{prefix}{name}.bin"
-        )
+    for name, band, fill in _uint16_bands(result, sensor_config):
+        band.astype(np.uint16).tofile(output_dir / f"{prefix}{name}.bin")
 
     result["aerosol"].astype(np.int16).tofile(output_dir / f"{prefix}sr_aerosol.bin")
     result["qa"].astype(np.uint8).tofile(output_dir / f"{prefix}sr_aerosol_qa.bin")
