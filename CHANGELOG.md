@@ -32,7 +32,8 @@ with an additional version indicator for modifications of this fork.
 
 - Landsat brightness temperature matches C LaSRC v3.5.1.0: thermal scale factor `1/0.00341802`,
   Level-1 QA fill, clamping to 150-350 K, and C's float/double arithmetic
-- Surface reflectance encoding matches C LaSRC's `convert_output`: saturated values encode to 65454 and exact 0.0 is fill
+- Surface reflectance encoding matches C LaSRC's `convert_output`: saturated values encode to
+  65454 and exact 0.0 is fill
 
 ### Security <!-- In case of vulnerabilities -->
 
