@@ -12,11 +12,13 @@ with an additional version indicator for modifications of this fork.
 
 ### Added <!-- New features -->
 
--
+- Landsat output writes the brightness temperature bands, `bt_band10` and `bt_band11`, which were
+  computed but not written
 
 ### Changed <!-- Changes in existing functionality -->
 
--
+- Landsat cirrus band output is named `toa_band9`, matching C LaSRC; it holds TOA reflectance
+  corrected for solar zenith
 
 ### Deprecated <!-- Soon-to-be removed features -->
 
@@ -28,7 +30,8 @@ with an additional version indicator for modifications of this fork.
 
 ### Fixed <!-- Any bug fixes -->
 
--
+- Landsat brightness temperature matches C LaSRC v3.5.1.0: thermal scale factor `1/0.00341802`,
+  Level-1 QA fill, clamping to 150-350 K, and C's float/double arithmetic
 
 ### Security <!-- In case of vulnerabilities -->
 

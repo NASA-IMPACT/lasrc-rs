@@ -134,6 +134,61 @@ fn cos_zenith_f32(sza_deg: f32) -> f32 {
     (sza_deg as f64 * DEG2RAD).cos() as f32
 }
 
+/// Encode brightness temperature (Kelvin) to Collection 2 uint16 like C LaSRC.
+///
+/// Fill pixels in the Level-1 QA become fill. Other values are clamped to
+/// [MIN_VALID_TH, MAX_VALID_TH] (compared in double, stored as float) and then
+/// scaled as C's `convert_output` does: float arithmetic, range checks against
+/// double bounds, `roundf`, and an input of exactly 0.0 written as fill.
+///
+/// # Panics
+///
+/// If `qa_band` does not have the shape of `bt` or is not in standard layout.
+pub fn encode_brightness_temperature(
+    bt: &ArrayView2<f32>,
+    qa_band: &ArrayView2<u16>,
+) -> Array2<u16> {
+    assert_eq!(bt.dim(), qa_band.dim(), "bt and qa_band shapes differ");
+    let qa = qa_band
+        .as_slice()
+        .expect("qa_band must be in standard (C-contiguous) layout");
+
+    let offset_value = (-OFFSET_TH) as f32;
+    let mult_value = MULT_FACTOR_TH as f32;
+    let min_value = ((MIN_VALID_TH + offset_value as f64) * mult_value as f64).max(0.0);
+    let max_value = ((MAX_VALID_TH + offset_value as f64) * mult_value as f64).min(u16::MAX as f64);
+
+    let (nlines, nsamps) = bt.dim();
+    let mut out = vec![SR_FILL_VALUE; nlines * nsamps];
+    out.par_chunks_mut(nsamps)
+        .enumerate()
+        .for_each(|(iline, row)| {
+            for (isamp, o) in row.iter_mut().enumerate() {
+                if is_fill_pixel(qa[iline * nsamps + isamp]) {
+                    continue;
+                }
+                let mut value = bt[(iline, isamp)];
+                if (value as f64) < MIN_VALID_TH {
+                    value = MIN_VALID_TH as f32;
+                } else if (value as f64) > MAX_VALID_TH {
+                    value = MAX_VALID_TH as f32;
+                }
+                if value == 0.0 {
+                    continue;
+                }
+                let tmp = (value + offset_value) * mult_value;
+                *o = if (tmp as f64) < min_value {
+                    min_value.trunc() as u16
+                } else if (tmp as f64) > max_value {
+                    max_value.trunc() as u16
+                } else {
+                    tmp.round() as u16
+                };
+            }
+        });
+    Array2::from_shape_vec((nlines, nsamps), out).expect("band size matches input")
+}
+
 /// Search outward in rings (up to `half_aero_window`) around a window center for
 /// the first non-fill pixel, scanning each ring line by line like C's
 /// `find_closest_non_fill`. Returns `(line, samp)`.
@@ -1176,27 +1231,10 @@ pub fn compute_surface_reflectance(
         })
         .collect();
 
-    // Scale brightness temperature bands
     let bt_out: Vec<Array2<u16>> = pool.install(|| {
         bt_bands
             .iter()
-            .map(|bt| {
-                let mut out = vec![SR_FILL_VALUE; npix];
-                out.par_chunks_mut(nsamps)
-                    .enumerate()
-                    .for_each(|(iline, row)| {
-                        for (isamp, o) in row.iter_mut().enumerate() {
-                            let val = bt[(iline, isamp)] as f64;
-                            if (MIN_VALID_TH..=MAX_VALID_TH).contains(&val) {
-                                *o = ((val - BAND_OFFSET_TH) * MULT_FACTOR_TH)
-                                    .round()
-                                    .clamp(0.0, u16::MAX as f64)
-                                    as u16;
-                            }
-                        }
-                    });
-                Array2::from_shape_vec((nlines, nsamps), out).expect("band size matches scene")
-            })
+            .map(|bt| encode_brightness_temperature(bt, qa_band))
             .collect()
     });
 
@@ -2004,6 +2042,28 @@ mod tests {
         };
         assert_eq!(result.sr_bands.len(), 8);
         assert_eq!(result.qa.shape(), &[nlines, nsamps]);
+    }
+
+    #[test]
+    fn test_encode_brightness_temperature_matches_c() {
+        // Expected values from C LaSRC v3.5.1.0 convert_output, including the
+        // 349.999 K / 350 K inversion from its double-precision range checks.
+        let kelvin = [
+            100.0f32, 150.0, 150.001, 295.25, 300.0, 349.999, 350.0, 400.0,
+        ];
+        let expected = [293u16, 293, 293, 42788, 44178, 58806, 58805, 58805];
+        let bt = Array2::from_shape_vec((1, kelvin.len()), kelvin.to_vec()).unwrap();
+        let qa = Array2::<u16>::zeros((1, kelvin.len()));
+        let out = encode_brightness_temperature(&bt.view(), &qa.view());
+        assert_eq!(out.as_slice().unwrap(), &expected);
+    }
+
+    #[test]
+    fn test_encode_brightness_temperature_fill() {
+        let bt = Array2::from_shape_vec((1, 3), vec![300.0f32, 300.0, 0.0]).unwrap();
+        let qa = Array2::from_shape_vec((1, 3), vec![1u16, 0, 0]).unwrap();
+        let out = encode_brightness_temperature(&bt.view(), &qa.view());
+        assert_eq!(out.as_slice().unwrap(), &[SR_FILL_VALUE, 44178, 293]);
     }
 
     #[test]

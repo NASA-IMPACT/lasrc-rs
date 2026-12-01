@@ -44,15 +44,15 @@ def read_landsat_scene(scene_dir: str | Path) -> dict:
         band_file = _find_band_file(band_files, band_num)
         if band_file is not None:
             with rasterio.open(band_file) as src:
-                data = src.read(1).astype(np.float32)
-                radiance = (
-                    data * metadata["rad_mult"][band_num]
-                    + metadata["rad_add"][band_num]
+                bt_bands.append(
+                    brightness_temperature(
+                        src.read(1),
+                        metadata["rad_mult"][band_num],
+                        metadata["rad_add"][band_num],
+                        metadata["k1"][band_num],
+                        metadata["k2"][band_num],
+                    )
                 )
-                k1 = metadata["k1"][band_num]
-                k2 = metadata["k2"][band_num]
-                bt = np.where(radiance > 0, k2 / np.log(k1 / radiance + 1.0), 0.0)
-                bt_bands.append(bt.astype(np.float32))
 
     qa_files = list(scene_dir.glob("*_QA_PIXEL.TIF"))
     if not qa_files:
@@ -71,6 +71,23 @@ def read_landsat_scene(scene_dir: str | Path) -> dict:
         "profile": profile,
         "product_id": product_id,
     }
+
+
+def brightness_temperature(
+    dn: np.ndarray, rad_mult: float, rad_add: float, k1: float, k2: float
+) -> np.ndarray:
+    """Brightness temperature (Kelvin, float32) from Level-1 thermal DN.
+
+    Reproduces C LaSRC's mix of precisions: radiance and ``k1 / radiance`` are
+    float, the ``+ 1.0``, log and ``k2 /`` are double, and the result is stored
+    as float. Pixels with non-positive radiance are 0.0.
+    """
+    f32 = np.float32
+    radiance = f32(rad_mult) * dn.astype(f32) + f32(rad_add)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (f32(k1) / radiance).astype(np.float64) + 1.0
+        bt = (float(f32(k2)) / np.log(ratio)).astype(f32)
+    return np.where(radiance > 0, bt, f32(0.0))
 
 
 def _find_band_file(band_files, band_id):

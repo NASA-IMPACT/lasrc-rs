@@ -17,6 +17,7 @@ __all__ = [
     "SR_FILL_VALUE",
     "PyAuxiliaryData",
     "PyLookupTables",
+    "encode_brightness_temperature",
     "process_sentinel_surface_reflectance",
     "process_surface_reflectance",
 ]
@@ -103,3 +104,7 @@ def process_sentinel_surface_reflectance(
     utm_zone: int,
     num_threads: int | None = None,
 ) -> SurfaceReflectanceResult: ...
+def encode_brightness_temperature(
+    bt: NDArray[np.float32],
+    qa_band: NDArray[np.uint16],
+) -> NDArray[np.uint16]: ...

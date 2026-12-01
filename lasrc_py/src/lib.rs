@@ -1,11 +1,12 @@
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use lasrc_core::constants::{AERO_FILL, ALGORITHM_VERSION, NSOLAR_ZEN_VALS, SR_FILL_VALUE};
 use lasrc_core::correction::{
-    compute_sentinel_surface_reflectance, compute_surface_reflectance, AuxiliaryData,
+    compute_sentinel_surface_reflectance, compute_surface_reflectance,
+    encode_brightness_temperature as encode_bt, AuxiliaryData,
 };
 use lasrc_core::geometry::SpaceDef;
 use lasrc_core::lut::LookupTables;
@@ -341,6 +342,37 @@ fn process_sentinel_surface_reflectance<'py>(
     Ok(dict)
 }
 
+/// Encode brightness temperature (Kelvin) to Collection 2 uint16 like C LaSRC.
+///
+/// Parameters
+/// ----------
+/// bt : 2-D float32 array
+///     Brightness temperature in Kelvin.
+/// qa_band : 2-D uint16 array
+///     Level-1 QA_PIXEL; pixels with the designated fill bit become fill (0).
+///
+/// Returns
+/// -------
+/// 2-D uint16 array
+#[pyfunction]
+fn encode_brightness_temperature<'py>(
+    py: Python<'py>,
+    bt: PyReadonlyArray2<'py, f32>,
+    qa_band: PyReadonlyArray2<'py, u16>,
+) -> PyResult<Bound<'py, PyArray2<u16>>> {
+    let bt = bt.as_array();
+    let qa_band = qa_band.as_array();
+    if bt.dim() != qa_band.dim() {
+        return Err(PyValueError::new_err("bt and qa_band shapes differ"));
+    }
+    if !qa_band.is_standard_layout() {
+        return Err(PyValueError::new_err(
+            "qa_band must be a C-contiguous array (use numpy.ascontiguousarray)",
+        ));
+    }
+    Ok(encode_bt(&bt, &qa_band).into_pyarray(py))
+}
+
 #[pymodule]
 fn lasrc(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ALGORITHM_VERSION", ALGORITHM_VERSION)?;
@@ -350,5 +382,6 @@ fn lasrc(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAuxiliaryData>()?;
     m.add_function(wrap_pyfunction!(process_surface_reflectance, m)?)?;
     m.add_function(wrap_pyfunction!(process_sentinel_surface_reflectance, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_brightness_temperature, m)?)?;
     Ok(())
 }
