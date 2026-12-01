@@ -3,7 +3,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use lasrc_core::constants::{AERO_FILL, ALGORITHM_VERSION, NSOLAR_ZEN_VALS, SR_FILL_VALUE};
+use lasrc_core::constants::{
+    AERO_FILL, ALGORITHM_VERSION, BT_FILL_VALUE, NSOLAR_ZEN_VALS, SR_FILL_VALUE,
+};
 use lasrc_core::correction::{
     compute_sentinel_surface_reflectance, compute_surface_reflectance,
     encode_brightness_temperature as encode_bt, AuxiliaryData,
@@ -349,7 +351,7 @@ fn process_sentinel_surface_reflectance<'py>(
 /// bt : 2-D float32 array
 ///     Brightness temperature in Kelvin.
 /// qa_band : 2-D uint16 array
-///     Level-1 QA_PIXEL; pixels with the designated fill bit become fill (0).
+///     Level-1 QA_PIXEL; pixels with the designated fill bit become BT_FILL_VALUE.
 ///
 /// Returns
 /// -------
@@ -377,6 +379,7 @@ fn encode_brightness_temperature<'py>(
 fn lasrc(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ALGORITHM_VERSION", ALGORITHM_VERSION)?;
     m.add("SR_FILL_VALUE", SR_FILL_VALUE)?;
+    m.add("BT_FILL_VALUE", BT_FILL_VALUE)?;
     m.add("AERO_FILL", AERO_FILL)?;
     m.add_class::<PyLookupTables>()?;
     m.add_class::<PyAuxiliaryData>()?;

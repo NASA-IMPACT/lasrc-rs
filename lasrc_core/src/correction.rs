@@ -140,10 +140,11 @@ struct OutputScale {
     mult_value: f32,
     min_value: f64,
     max_value: f64,
+    fill: u16,
 }
 
 impl OutputScale {
-    fn new(offset: f64, mult: f64, min_valid: f64, max_valid: f64) -> Self {
+    fn new(offset: f64, mult: f64, min_valid: f64, max_valid: f64, fill: u16) -> Self {
         let offset_value = offset as f32;
         let mult_value = mult as f32;
         Self {
@@ -151,6 +152,7 @@ impl OutputScale {
             mult_value,
             min_value: ((min_valid + offset_value as f64) * mult_value as f64).max(0.0),
             max_value: ((max_valid + offset_value as f64) * mult_value as f64).min(u16::MAX as f64),
+            fill,
         }
     }
 
@@ -160,11 +162,18 @@ impl OutputScale {
             MULT_FACTOR_REFL,
             MIN_VALID_REFL,
             MAX_VALID_REFL,
+            SR_FILL_VALUE,
         )
     }
 
     fn thermal() -> Self {
-        Self::new(-OFFSET_TH, MULT_FACTOR_TH, MIN_VALID_TH, MAX_VALID_TH)
+        Self::new(
+            -OFFSET_TH,
+            MULT_FACTOR_TH,
+            MIN_VALID_TH,
+            MAX_VALID_TH,
+            BT_FILL_VALUE,
+        )
     }
 
     /// C's `convert_output` for one value: float arithmetic, range checks
@@ -175,7 +184,7 @@ impl OutputScale {
     #[inline]
     fn convert(&self, value: f32) -> u16 {
         if value == 0.0 {
-            return SR_FILL_VALUE;
+            return self.fill;
         }
         let tmp = (value + self.offset_value) * self.mult_value;
         if (tmp as f64) < self.min_value {
@@ -209,7 +218,7 @@ pub fn encode_brightness_temperature(
     let scale = OutputScale::thermal();
 
     let (nlines, nsamps) = bt.dim();
-    let mut out = vec![SR_FILL_VALUE; nlines * nsamps];
+    let mut out = vec![BT_FILL_VALUE; nlines * nsamps];
     out.par_chunks_mut(nsamps)
         .enumerate()
         .for_each(|(iline, row)| {
@@ -2107,7 +2116,7 @@ mod tests {
         let bt = Array2::from_shape_vec((1, 3), vec![300.0f32, 300.0, 0.0]).unwrap();
         let qa = Array2::from_shape_vec((1, 3), vec![1u16, 0, 0]).unwrap();
         let out = encode_brightness_temperature(&bt.view(), &qa.view());
-        assert_eq!(out.as_slice().unwrap(), &[SR_FILL_VALUE, 44178, 293]);
+        assert_eq!(out.as_slice().unwrap(), &[BT_FILL_VALUE, 44178, 293]);
     }
 
     #[test]

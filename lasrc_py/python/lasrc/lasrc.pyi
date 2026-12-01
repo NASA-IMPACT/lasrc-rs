@@ -14,6 +14,7 @@ from lasrc.results import SurfaceReflectanceResult
 __all__ = [
     "AERO_FILL",
     "ALGORITHM_VERSION",
+    "BT_FILL_VALUE",
     "SR_FILL_VALUE",
     "PyAuxiliaryData",
     "PyLookupTables",
@@ -24,6 +25,7 @@ __all__ = [
 
 ALGORITHM_VERSION: Final[str]
 SR_FILL_VALUE: Final[int]
+BT_FILL_VALUE: Final[int]
 AERO_FILL: Final[int]
 
 @final

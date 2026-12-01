@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import rasterio
 
-from lasrc.lasrc import AERO_FILL, SR_FILL_VALUE
+from lasrc.lasrc import AERO_FILL, BT_FILL_VALUE, SR_FILL_VALUE
 from lasrc.results import SurfaceReflectanceResult
 from lasrc.sensors import SensorConfig
 
@@ -46,9 +46,11 @@ def _write_band(
 
 
 def _uint16_bands(result: SurfaceReflectanceResult, sensor_config: SensorConfig):
-    """(name, band) pairs for the reflectance bands, then any thermal bands."""
-    yield from zip(sensor_config["refl_band_names"], result["sr_bands"])
-    yield from zip(sensor_config["thm_band_names"], result.get("bt_bands", []))
+    """(name, band, fill) for the reflectance bands, then any thermal bands."""
+    for name, band in zip(sensor_config["refl_band_names"], result["sr_bands"]):
+        yield name, band, SR_FILL_VALUE
+    for name, band in zip(sensor_config["thm_band_names"], result.get("bt_bands", [])):
+        yield name, band, BT_FILL_VALUE
 
 
 def write_espa_output(
@@ -72,14 +74,14 @@ def write_espa_output(
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{product_id}_" if product_id else ""
 
-    for name, band in _uint16_bands(result, sensor_config):
+    for name, band, fill in _uint16_bands(result, sensor_config):
         _write_band(
             output_dir / f"{prefix}{name}.img",
             band.astype(np.uint16),
             crs,
             transform,
             driver="ENVI",
-            nodata=SR_FILL_VALUE,
+            nodata=fill,
         )
 
     _write_band(
@@ -125,14 +127,14 @@ def write_cog_output(
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{product_id}_" if product_id else ""
 
-    for name, band in _uint16_bands(result, sensor_config):
+    for name, band, fill in _uint16_bands(result, sensor_config):
         _write_band(
             output_dir / f"{prefix}{name}.tif",
             band.astype(np.uint16),
             crs,
             transform,
             driver="GTiff",
-            nodata=SR_FILL_VALUE,
+            nodata=fill,
             **_COG_CREATION_OPTS,
         )
 
@@ -166,7 +168,7 @@ def write_numpy(
     output_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"{product_id}_" if product_id else ""
 
-    for name, band in _uint16_bands(result, sensor_config):
+    for name, band, fill in _uint16_bands(result, sensor_config):
         band.astype(np.uint16).tofile(output_dir / f"{prefix}{name}.bin")
 
     result["aerosol"].astype(np.int16).tofile(output_dir / f"{prefix}sr_aerosol.bin")

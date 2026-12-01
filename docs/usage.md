@@ -166,7 +166,7 @@ Other options (see `--help`):
 | `sr_aerosol_qa` | `uint8` | Aerosol retrieval QA flags |
 
 The values and dtypes match the C LaSRC output. Fill values are exported as
-`lasrc.SR_FILL_VALUE` and `lasrc.AERO_FILL`.
+`lasrc.SR_FILL_VALUE`, `lasrc.BT_FILL_VALUE` and `lasrc.AERO_FILL`.
 
 ### Python
 

@@ -48,6 +48,7 @@ pixel changed by this release matches C.
 
 - Landsat output writes the brightness temperature bands, `bt_band10` and `bt_band11`, which were
   computed but not written
+- `lasrc.BT_FILL_VALUE`, the brightness temperature fill value
 
 ### Changed
 
