@@ -134,12 +134,65 @@ fn cos_zenith_f32(sza_deg: f32) -> f32 {
     (sza_deg as f64 * DEG2RAD).cos() as f32
 }
 
+/// One output band type's scale and range in C LaSRC's `convert_output`.
+struct OutputScale {
+    offset_value: f32,
+    mult_value: f32,
+    min_value: f64,
+    max_value: f64,
+}
+
+impl OutputScale {
+    fn new(offset: f64, mult: f64, min_valid: f64, max_valid: f64) -> Self {
+        let offset_value = offset as f32;
+        let mult_value = mult as f32;
+        Self {
+            offset_value,
+            mult_value,
+            min_value: ((min_valid + offset_value as f64) * mult_value as f64).max(0.0),
+            max_value: ((max_valid + offset_value as f64) * mult_value as f64).min(u16::MAX as f64),
+        }
+    }
+
+    fn reflectance() -> Self {
+        Self::new(
+            BAND_OFFSET_REFL,
+            MULT_FACTOR_REFL,
+            MIN_VALID_REFL,
+            MAX_VALID_REFL,
+        )
+    }
+
+    fn thermal() -> Self {
+        Self::new(-OFFSET_TH, MULT_FACTOR_TH, MIN_VALID_TH, MAX_VALID_TH)
+    }
+
+    /// C's `convert_output` for one value: float arithmetic, range checks
+    /// against the double bounds (truncated when assigned), `roundf`, and an
+    /// input of exactly 0.0 written as fill. At the top of the range the float
+    /// result can exceed the double bound, so a value at the valid maximum can
+    /// encode one lower than a value just below it.
+    #[inline]
+    fn convert(&self, value: f32) -> u16 {
+        if value == 0.0 {
+            return SR_FILL_VALUE;
+        }
+        let tmp = (value + self.offset_value) * self.mult_value;
+        if (tmp as f64) < self.min_value {
+            self.min_value as u16
+        } else if (tmp as f64) > self.max_value {
+            self.max_value as u16
+        } else {
+            tmp.round() as u16
+        }
+    }
+}
+
 /// Encode brightness temperature (Kelvin) to Collection 2 uint16 like C LaSRC.
 ///
 /// Fill pixels in the Level-1 QA become fill. Other values are clamped to
 /// [MIN_VALID_TH, MAX_VALID_TH] (compared in double, stored as float) and then
-/// scaled as C's `convert_output` does: float arithmetic, range checks against
-/// double bounds, `roundf`, and an input of exactly 0.0 written as fill.
+/// scaled as C's `convert_output` does (see `OutputScale::convert`).
 ///
 /// # Panics
 ///
@@ -153,10 +206,7 @@ pub fn encode_brightness_temperature(
         .as_slice()
         .expect("qa_band must be in standard (C-contiguous) layout");
 
-    let offset_value = (-OFFSET_TH) as f32;
-    let mult_value = MULT_FACTOR_TH as f32;
-    let min_value = ((MIN_VALID_TH + offset_value as f64) * mult_value as f64).max(0.0);
-    let max_value = ((MAX_VALID_TH + offset_value as f64) * mult_value as f64).min(u16::MAX as f64);
+    let scale = OutputScale::thermal();
 
     let (nlines, nsamps) = bt.dim();
     let mut out = vec![SR_FILL_VALUE; nlines * nsamps];
@@ -173,17 +223,7 @@ pub fn encode_brightness_temperature(
                 } else if (value as f64) > MAX_VALID_TH {
                     value = MAX_VALID_TH as f32;
                 }
-                if value == 0.0 {
-                    continue;
-                }
-                let tmp = (value + offset_value) * mult_value;
-                *o = if (tmp as f64) < min_value {
-                    min_value.trunc() as u16
-                } else if (tmp as f64) > max_value {
-                    max_value.trunc() as u16
-                } else {
-                    tmp.round() as u16
-                };
+                *o = scale.convert(value);
             }
         });
     Array2::from_shape_vec((nlines, nsamps), out).expect("band size matches input")
@@ -1134,11 +1174,7 @@ pub fn compute_surface_reflectance(
     // the output integers so no full-scene floating point copy of the SR bands
     // is kept.
     // C code: rotoa = (rsurf * bttatmg[ib] / (1 - bsatm[ib] * rsurf) + broatm[ib]) * btgo[ib]
-    // C uses float (f32) arithmetic for output scaling:
-    //   float tmpf = (sband[band][pix] + offset_value) * mult_value;
-    //   out_band[pix] = roundf(tmpf);
-    let offset_f32 = BAND_OFFSET_REFL as f32;
-    let mult_f32 = MULT_FACTOR_REFL as f32;
+    let sr_scale = OutputScale::reflectance();
     let mut sr_out: Vec<Vec<u16>> = (0..nbands).map(|_| vec![SR_FILL_VALUE; npix]).collect();
 
     // Transpose band-major buffers into per-row sets of band slices so each
@@ -1216,8 +1252,7 @@ pub fn compute_surface_reflectance(
                             roslamb
                         };
 
-                        let tmpf = (roslamb as f32 + offset_f32) * mult_f32;
-                        sr_row[iband][isamp] = tmpf.round().clamp(0.0, u16::MAX as f32) as u16;
+                        sr_row[iband][isamp] = sr_scale.convert(roslamb as f32);
                     }
                 }
             });
@@ -1920,8 +1955,7 @@ pub fn compute_sentinel_surface_reflectance(
     // SR is written straight to the scaled output so no full-scene f64 copy
     // of all bands is ever held. The B01 aerosol QA bits need the unscaled
     // B01 value, so they are computed here too.
-    let offset_f32 = BAND_OFFSET_REFL as f32;
-    let mult_f32 = MULT_FACTOR_REFL as f32;
+    let sr_scale = OutputScale::reflectance();
     let mut sr_out: Vec<Vec<u16>> = (0..nbands).map(|_| vec![SR_FILL_VALUE; npix]).collect();
 
     // Transpose band-major buffers into per-row sets of band slices so each
@@ -1968,8 +2002,7 @@ pub fn compute_sentinel_surface_reflectance(
                         };
 
                         let val_f32 = val as f32;
-                        let tmpf = (val_f32 + offset_f32) * mult_f32;
-                        sr_row[iband][isamp] = tmpf.round().clamp(0.0, u16::MAX as f32) as u16;
+                        sr_row[iband][isamp] = sr_scale.convert(val_f32);
 
                         // Aerosol QA bits on B01 (not B00 like Landsat)
                         if iband == DNS_BAND1 {
@@ -2056,6 +2089,17 @@ mod tests {
         let qa = Array2::<u16>::zeros((1, kelvin.len()));
         let out = encode_brightness_temperature(&bt.view(), &qa.view());
         assert_eq!(out.as_slice().unwrap(), &expected);
+    }
+
+    #[test]
+    fn test_reflectance_output_matches_c() {
+        // Expected values from C LaSRC v3.5.1.0 convert_output: 1.6 encodes to
+        // 65454 (float result above the double bound) and exact 0.0 is fill.
+        let scale = OutputScale::reflectance();
+        let refl = [-0.2f32, 0.0, 0.1, 1.5999, 1.6];
+        let expected = [0u16, SR_FILL_VALUE, 10909, 65451, 65454];
+        let out: Vec<u16> = refl.iter().map(|&v| scale.convert(v)).collect();
+        assert_eq!(out, expected);
     }
 
     #[test]
