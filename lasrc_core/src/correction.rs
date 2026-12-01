@@ -176,11 +176,16 @@ impl OutputScale {
         )
     }
 
-    /// C's `convert_output` for one value: float arithmetic, range checks
-    /// against the double bounds (truncated when assigned), `roundf`, and an
-    /// input of exactly 0.0 written as fill. At the top of the range the float
-    /// result can exceed the double bound, so a value at the valid maximum can
-    /// encode one lower than a value just below it.
+    /// C's `convert_output` for one value:
+    ///
+    /// - float arithmetic
+    /// - range checks against the double bounds, truncated when assigned
+    /// - `roundf`
+    /// - an input of exactly 0.0 written as fill
+    ///
+    /// Kept for parity with C: at the top of the range the float result can
+    /// exceed the double bound, so a value clamped to the valid maximum (every
+    /// saturated reflectance pixel) encodes one lower than values just below it.
     #[inline]
     fn convert(&self, value: f32) -> u16 {
         if value == 0.0 {
@@ -200,9 +205,10 @@ impl OutputScale {
 /// Encode brightness temperature (Kelvin) to uint16 as C LaSRC writes it:
 /// scale 0.00341802, offset 149 (USGS Collection 2 thermal scaling).
 ///
-/// Fill pixels in the Level-1 QA become fill. Other values are clamped to
-/// [MIN_VALID_TH, MAX_VALID_TH] (compared in double, stored as float) and then
-/// scaled as C's `convert_output` does (see `OutputScale::convert`).
+/// - Fill pixels in the Level-1 QA become `BT_FILL_VALUE`
+/// - Other values are clamped to [MIN_VALID_TH, MAX_VALID_TH], compared in
+///   double and stored as float
+/// - Then scaled as C's `convert_output` does (see `OutputScale::convert`)
 ///
 /// # Panics
 ///
