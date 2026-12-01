@@ -78,9 +78,13 @@ def brightness_temperature(
 ) -> np.ndarray:
     """Brightness temperature (Kelvin, float32) from Level-1 thermal DN.
 
-    Reproduces C LaSRC's mix of precisions: radiance and ``k1 / radiance`` are
-    float, the ``+ 1.0``, log and ``k2 /`` are double, and the result is stored
-    as float. Pixels with non-positive radiance are 0.0.
+    Reproduces C LaSRC's mix of precisions:
+
+    - radiance and ``k1 / radiance`` are float
+    - the ``+ 1.0``, log and ``k2 /`` are double
+    - the result is stored as float
+
+    Pixels with non-positive radiance are 0.0.
     """
     f32 = np.float32
     radiance = f32(rad_mult) * dn.astype(f32) + f32(rad_add)

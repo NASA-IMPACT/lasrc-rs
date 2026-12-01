@@ -344,7 +344,8 @@ fn process_sentinel_surface_reflectance<'py>(
     Ok(dict)
 }
 
-/// Encode brightness temperature (Kelvin) to Collection 2 uint16 like C LaSRC.
+/// Encode brightness temperature (Kelvin) to uint16 as C LaSRC writes it:
+/// scale 0.00341802, offset 149 (USGS Collection 2 thermal scaling).
 ///
 /// Parameters
 /// ----------
