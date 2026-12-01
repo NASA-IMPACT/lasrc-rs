@@ -5,9 +5,15 @@ The conversion (``lasrc_ancillary.providers.gdas.convert.prepare_gdas``) needs t
 """
 
 from lasrc_ancillary.providers.gdas.cycles import (
+    MODES,
+    GdasFile,
+    Mode,
+    PairMode,
     cycle_weights,
     gdas_cycles,
-    gdas_cycles_for_windows,
+    gdas_files,
+    gdas_files_for_windows,
+    mode_of,
 )
 from lasrc_ancillary.providers.gdas.fetch import (
     NODD_BUCKET,
@@ -23,17 +29,23 @@ from lasrc_ancillary.providers.gdas.fetch import (
 )
 
 __all__ = [
+    "MODES",
     "NODD_BUCKET",
     "RESOLUTIONS",
+    "GdasFile",
     "GdasMissing",
     "GdasNotYetPublished",
     "GdasUnavailable",
+    "Mode",
+    "PairMode",
     "Resolution",
     "cycle_weights",
     "fetch_gdas",
     "fetch_gdas_pair",
     "find_gdas",
     "gdas_cycles",
-    "gdas_cycles_for_windows",
+    "gdas_files",
+    "gdas_files_for_windows",
     "locate_gdas",
+    "mode_of",
 ]
