@@ -3,6 +3,7 @@ import importlib.metadata as _metadata
 from lasrc.lasrc import (
     AERO_FILL,
     ALGORITHM_VERSION,
+    BT_FILL_VALUE,
     SR_FILL_VALUE,
     PyAuxiliaryData,
     PyLookupTables,
@@ -15,6 +16,7 @@ __version__ = _metadata.version("lasrc")
 __all__ = [
     "AERO_FILL",
     "ALGORITHM_VERSION",
+    "BT_FILL_VALUE",
     "SR_FILL_VALUE",
     "PyAuxiliaryData",
     "PyLookupTables",

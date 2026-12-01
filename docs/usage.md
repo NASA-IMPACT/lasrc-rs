@@ -219,11 +219,13 @@ Other options (see `--help`):
 | Band | dtype | Contents |
 |---|---|---|
 | `sr_band<n>` | `uint16` | Surface reflectance |
+| `toa_band9` | `uint16` | Landsat cirrus TOA reflectance, corrected for solar zenith |
+| `bt_band10`, `bt_band11` | `uint16` | Landsat brightness temperature |
 | `sr_aerosol` | `int16` | Retrieved aerosol optical thickness |
 | `sr_aerosol_qa` | `uint8` | Aerosol retrieval QA flags |
 
 The values and dtypes match the C LaSRC output. Fill values are exported as
-`lasrc.SR_FILL_VALUE` and `lasrc.AERO_FILL`.
+`lasrc.SR_FILL_VALUE`, `lasrc.BT_FILL_VALUE` and `lasrc.AERO_FILL`.
 
 ### Python
 

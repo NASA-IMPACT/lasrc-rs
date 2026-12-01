@@ -32,7 +32,7 @@ SENSORS: dict[str, SensorConfig] = {
             "sr_band5",
             "sr_band6",
             "sr_band7",
-            "sr_band9",
+            "toa_band9",
         ],
         "thm_band_names": ["bt_band10", "bt_band11"],
         "input_band_names": [
@@ -71,7 +71,7 @@ SENSORS: dict[str, SensorConfig] = {
             "sr_band5",
             "sr_band6",
             "sr_band7",
-            "sr_band9",
+            "toa_band9",
         ],
         "thm_band_names": ["bt_band10", "bt_band11"],
         "input_band_names": [
