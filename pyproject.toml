@@ -27,7 +27,7 @@ dev = [
     "pytest>=9.1.1",
     "ruff>=0.17.6",
     "rumdl>=0.3.6",
-    "types-rasterio>=1.5.0 ; python_full_version >= '3.12'",
+    "types-rasterio>=1.5.2.20261122 ; python_full_version >= '3.12'",
 ]
 
 [[tool.mypy.overrides]]
