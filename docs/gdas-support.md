@@ -21,6 +21,7 @@
       - [Version and debug output](#version-and-debug-output)
   - [Using GDAS in lasrc-rs](#using-gdas-in-lasrc-rs) - [GDAS data on the NODD bucket](#gdas-data-on-the-nodd-bucket) -
   [Finding the files for a granule](#finding-the-files-for-a-granule) -
+  [Forward and historical modes](#forward-and-historical-modes) -
   [Orchestration: triggering from the granule ID](#orchestration-triggering-from-the-granule-id) -
   [Processing: using the exact time](#processing-using-the-exact-time) -
   [Interpolating without index arithmetic](#interpolating-without-index-arithmetic) -
@@ -328,7 +329,7 @@ production values (3x3 for Landsat, 6 for Sentinel-2). The 1x1 values are left i
 ## Using GDAS in lasrc-rs
 
 lasrc-rs follows the upstream approach of making GDAS look like VIIRS, with the conversion outside
-`lasrc` itself. `lasrc ancillary gdas` (in `lasrc_ancillary/`) finds and fetches the two cycles,
+`lasrc` itself. `lasrc ancillary gdas` (in `lasrc_ancillary/`) finds and fetches a pair of GDAS files,
 interpolates them, and writes a file in the layout of a VIIRS `V*04ANC` file, which `lasrc` reads
 through `--wv-oz-hdf`. See [`usage.md`](usage.md) for how to run it.
 
@@ -362,6 +363,7 @@ are not part of the upstream branch.
 | `pgrb2`             | The same, in GRIB edition 2                                                                                                                              |
 | `1p00`, `0p25`      | Grid spacing, 1.00 or 0.25 degree. The older `pgrbf00.grib2` files have no resolution tag and are 1 degree                                               |
 | `f00`, `f000`       | Forecast hour 0, the "0-hour forecast" upstream uses. `f03`, `f06` and `f09` are later forecast hours from the same run                                  |
+| `f06`, `f006`       | Forecast hour 6, valid at the next cycle. Forward mode uses it. The older keys are `pgrbf06.grib2`                                                       |
 | `anl`               | The analysis. This is not what upstream uses                                                                                                             |
 | `.grib2`            | GRIB edition 2. The newer keys drop the suffix (the `pgrb2` part says it)                                                                                |
 | `.idx`              | Text inventory of the GRIB messages with byte offsets (wgrib2 format)                                                                                    |
@@ -397,16 +399,36 @@ cycle2 = cycle1 + 6 hours
 ```
 
 - There is no longitude or local time adjustment. The UTC time already carries it.
-- Build both keys from each cycle's own UTC date. `cycle2` is on the next day when `cycle1` is 18Z. Near the date line
-  the UTC date also differs from the local date, so never use the local date.
+- `cycle2` comes from one of two files, both valid at `cycle2`. Historical mode uses the 0-hour file of `cycle2`, and
+  forward mode the 6 hour forecast (`f006`) of `cycle1`, which sits in the `cycle1` directory.
+- Build each key from the UTC date of its file's own cycle (reference time). `cycle2` is on the next day when `cycle1`
+  is 18Z, which matters for the historical pair. Near the date line the UTC date also differs from the local date, so
+  never use the local date.
 - A time exactly on a cycle gives that cycle a weight of 1 and the next a weight of 0. The second file is still
   required. This is rare enough to ignore.
 
+#### Forward and historical modes
+
+| Mode         | Files                                     | Optimizes for    |
+| ------------ | ----------------------------------------- | ---------------- |
+| `forward`    | `cycle1` `f000` and `cycle1` `f006`       | Delivery latency |
+| `historical` | `cycle1` `f000` and `cycle2` `f000`       | Accuracy         |
+| `auto`       | `historical` if published, else `forward` | Both             |
+
+`auto` is the default. It makes one pipeline serve both needs: a granule processed soon after acquisition gets the
+forward pair, and a backlogged or backfilled granule gets the historical pair. `auto` also falls back to the forward
+pair across archive gaps where `cycle2` `f000` is missing and `cycle1` `f006` is present. The `f006` archive gaps have
+not been measured. Any other pair is rejected, even when its valid times bracket the acquisition. The output file
+records the pair it used in its `gdas_mode` attribute, with the reference time and forecast hour of each file, since
+the same scene gives different water vapor and ozone in each mode.
+
 The 0-hour files land on NODD about 7 hours after their cycle time (median 6.8 hours, 95% within 7.6, over a year of
-cycles, see the appendix). A granule is ready when `cycle2` lands:
+cycles, see the appendix). A historical pair is ready when `cycle2` `f000` lands, and a forward pair when `cycle1`
+`f006` lands:
 
 ```text
-ready ~= cycle2 + 7 hours        (7 to 13 hours after acquisition)
+historical: ready ~= cycle2 + 7 hours        (7 to 13 hours after acquisition)
+forward:    ready ~= cycle1 + 7 hours        (1 to 7 hours after acquisition)
 ```
 
 The wait depends on where `t` falls within its 6 hour window. A granule imaged just after a cycle waits about 13 hours,
@@ -428,12 +450,12 @@ and long waits move with latitude too. Some examples, assuming 10:30 local and i
 | Canberra, 149E   | 00:34                | 00Z, 06Z | 13:00            | ~12.5 hours |
 | Wellington, 175E | 22:51 (previous day) | 18Z, 00Z | 07:00            | ~8 hours    |
 
-The wait drops from about 13 hours to about 7 where the UTC time crosses a cycle, near 112.5W, 22.5W, 67.5E and 157.5E,
-then grows again going east.
+The wait in the table is for historical mode. Forward mode waits 6 hours less. The wait drops by 6 hours where the UTC
+time crosses a cycle, near 112.5W, 22.5W, 67.5E and 157.5E, then grows again going east.
 
 Later forecast hours of the same run land within minutes of its 0-hour file. On 2026-11-10, the 00Z `f006` (valid at
-06Z) landed at 07:08, while the 06Z `f000` landed at 12:47. Using the previous cycle's 6 hour forecast for `cycle2`
-would cut the wait to about 1 to 7 hours. Upstream does not do this. It assumes 0-hour files.
+06Z) landed at 07:08, while the 06Z `f000` landed at 12:47. Forward mode relies on this. Upstream uses 0-hour files
+only, the historical pair.
 
 Finding the files happens twice, in two layers that know different things. The orchestration layer decides when a
 granule can run, and knows only the granule ID. The processing layer picks the files the result depends on, and has the
@@ -478,12 +500,13 @@ The orchestration layer then:
 1. Takes a window of the estimate plus or minus 30 minutes, clipped to the UTC date in the ID. For Sentinel-2 it also
    clips the start to the datatake start. The margin covers node time drift and the approximations. The estimate is not
    yet checked on Sentinel-2.
-2. Lists every cycle the window touches. That is two cycles, or three when the window spans a cycle boundary (about 1
-   granule in 6).
-3. Triggers the granule when the last of those cycles appears on NODD (an S3 event or polling), not after a fixed delay,
-   since publishing times vary.
+2. Lists, for each candidate mode, every file the window needs (`gdas_files_for_windows`). A window spanning a cycle
+   boundary (about 1 granule in 6) needs the files of both `cycle1` values.
+3. Triggers the granule when every file of any one mode's list is on NODD (an S3 event or polling), not after a fixed
+   delay, since publishing times vary. In `auto` that is usually the forward list. The historical list still triggers
+   a granule whose `cycle1` `f006` is missing.
 
-Waiting for all the cycles in the window is conservative. A granule whose window spans a boundary waits up to 6 hours
+Waiting for all the files in the window is conservative. A granule whose window spans a boundary waits up to 6 hours
 longer than it needs to, but the processing layer almost never has to retry.
 
 The estimate is only a gate. It decides when to run, never which files the result uses.
@@ -496,17 +519,17 @@ The processing layer reads the exact UTC time from the scene metadata:
 - Sentinel-2: the tile's `SENSING_TIME` from `GRANULE/*/MTD_TL.xml`, not `PRODUCT_START_TIME` or the time in the product
   name.
 
-From that time it computes `cycle1` and `cycle2` with the rule above, and finds or fetches those two files itself. It
-doesn't take a file list from the orchestration layer, so a wrong estimate can't select the wrong files. It checks each
-file's valid time from the GRIB metadata, and that the two valid times bracket the acquisition time, before
-interpolating.
+From that time it computes `cycle1` and `cycle2` with the rule above, and finds or fetches the first complete pair for
+its mode itself. It doesn't take a file list from the orchestration layer, so a wrong estimate can't select the wrong
+files. It checks each file's reference and valid time from the GRIB metadata, that the two valid times bracket the
+acquisition time, and that the files are a forward or historical pair, before interpolating.
 
 When the orchestration layer was wrong:
 
 | Case                                                                               | What happens                                                                          |
 | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Triggered early: `cycle2` is not on NODD yet                                       | Report it as not yet published, so the orchestration retries                          |
-| Still missing well past the expected latency (for example 24 hours after `cycle2`) | Fail with a normal error, so a gap in the archive doesn't retry forever               |
+| Triggered early: no pair is complete on NODD yet                                   | Report it as not yet published, so the orchestration retries                          |
+| Still no pair well past the expected latency (24 hours after `cycle2`)             | Fail with a normal error, so a gap in the archive doesn't retry forever               |
 | Staged files that don't bracket the acquisition time                               | Ignore them and fetch the right pair, or fail with a clear error when fetching is off |
 
 An estimate that is late only delays the granule. It can't change the result.
@@ -569,12 +592,12 @@ publish in the same study).
 (table above). It has fewer observations than GDAS. Whether that matters for water vapor and ozone is for the science
 team, and it is a different input from upstream.
 
-| Input for `cycle2`        | Ready after acquisition | Wait after Sentinel-2 entry (median) |
-| ------------------------- | ----------------------- | ------------------------------------ |
-| GDAS `f000` (upstream)    | 7 to 13 h               | about 5.7 h                          |
-| GFS `f000`                | 3.5 to 9.5 h            | about 2.2 h                          |
-| GDAS `f006` from `cycle1` | 1 to 7 h                | about 0                              |
-| GFS `f006` from `cycle1`  | 0 to 3.6 h              | about 0                              |
+| Input for `cycle2`                       | Ready after acquisition | Wait after Sentinel-2 entry (median) |
+| ---------------------------------------- | ----------------------- | ------------------------------------ |
+| GDAS `f000` (upstream)                   | 7 to 13 h               | about 5.7 h                          |
+| GFS `f000`                               | 3.5 to 9.5 h            | about 2.2 h                          |
+| GDAS `f006` from `cycle1` (forward mode) | 1 to 7 h                | about 0                              |
+| GFS `f006` from `cycle1`                 | 0 to 3.6 h              | about 0                              |
 
 GDAS and GFS share many of the same properties (NODD bucket, file formats, naming conventions) so switching between them
 should not be very difficult, but will likely require rerunning sensitivity analyses.

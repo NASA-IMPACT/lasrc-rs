@@ -9,8 +9,10 @@ from moto import mock_aws
 DATA = Path(__file__).parent / "data"
 F00 = DATA / "gdas.20261115.t00z.1p00.grib2"
 F06 = DATA / "gdas.20261115.t06z.1p00.grib2"
+F00F06 = DATA / "gdas.20261115.t00z.1p00.f006.grib2"
 K00 = "gdas.20261115/00/atmos/gdas.t00z.pgrb2.1p00.f000"
 K06 = "gdas.20261115/06/atmos/gdas.t06z.pgrb2.1p00.f000"
+K00F06 = "gdas.20261115/00/atmos/gdas.t00z.pgrb2.1p00.f006"
 REGION = "us-east-1"
 
 
@@ -53,10 +55,10 @@ def put(s3) -> Callable[..., None]:
 
 @pytest.fixture
 def nodd(s3, put) -> Callable[..., object]:
-    """A bucket (default: the NODD bucket) holding any of the fixture cycles K00 and K06."""
+    """A bucket (default: the NODD bucket) holding any of the fixture files K00, K06, K00F06."""
 
     def _nodd(*keys: str, bucket: str = NODD_BUCKET):
-        data = {K00: F00, K06: F06}
+        data = {K00: F00, K06: F06, K00F06: F00F06}
         put({k: data[k].read_bytes() for k in keys}, bucket=bucket)
         return s3
 
