@@ -13,7 +13,7 @@ dependencies = []
 [project.optional-dependencies]
 gdas = [
     "click>=8.1",
-    "boto3>=1.28",
+    "boto3>=1.44.11",
     "h5py>=3.8",
     "numpy>=1.24",
     "rasterio>=1.3",
