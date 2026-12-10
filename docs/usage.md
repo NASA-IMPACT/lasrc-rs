@@ -142,6 +142,11 @@ and `lasrc_ancillary.providers.gdas` use only the standard library, so a Lambda 
   as `not_before`), list the files each candidate mode needs for the windows
   (`gdas_files_for_windows(windows, mode)`, one list per mode), and trigger once `find_gdas` finds
   every file of any one of them.
+- **Notifications**: the NODD bucket sends an event for each new object to the SNS topic
+  `NODD_TOPIC_ARN`. `sns_filter_policy(mode, resolution)` returns the filter policy for a
+  subscription to it. Set `FilterPolicyScope` to `MessageBody`. The policy passes the `.idx` file
+  of each GDAS file the mode uses. A `.idx` file lands after its GRIB file. Its event means the
+  file is ready to fetch.
 - **Processing**: `lasrc ancillary gdas` (or `lasrc_ancillary.providers.gdas.convert.prepare_gdas` from
   Python) uses the exact time from the metadata and finds the files itself, so a wrong estimate
   only costs a retry (`status=not-yet-published`, or `GdasNotYetPublished`).

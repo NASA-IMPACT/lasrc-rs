@@ -1,8 +1,14 @@
 import datetime as dt
+import fnmatch
 
 import pytest
 from lasrc_ancillary.providers.gdas.cycles import GdasFile
-from lasrc_ancillary.providers.gdas.fetch import fetch_gdas, find_gdas, locate_gdas
+from lasrc_ancillary.providers.gdas.fetch import (
+    fetch_gdas,
+    find_gdas,
+    locate_gdas,
+    sns_filter_policy,
+)
 
 
 def iso(s: str) -> dt.datetime:
@@ -180,3 +186,72 @@ def test_locate_gdas_reports_each_cycle(s3, put):
     put({KEY: GRIB})
     files = [f0("2026-03-14T12:00Z"), f0("2026-03-14T18:00Z")]
     assert locate_gdas(files, s3) == [KEY, None]
+
+
+def policy_matches(policy: dict, key: str) -> bool:
+    """Whether an S3 event for ``key`` passes the policy, for the operators it uses."""
+    records = policy["Records"]
+    if not any(
+        "ObjectCreated:Put".startswith(p["prefix"]) for p in records["eventName"]
+    ):
+        return False
+    return any(
+        fnmatch.fnmatchcase(key, p["wildcard"]) for p in records["s3"]["object"]["key"]
+    )
+
+
+def test_sns_filter_policy_auto():
+    assert sns_filter_policy() == {
+        "Records": {
+            "eventName": [{"prefix": "ObjectCreated:"}],
+            "s3": {
+                "object": {
+                    "key": [
+                        {"wildcard": "gdas.*.pgrb2.1p00.f000.idx"},
+                        {"wildcard": "gdas.*.pgrb2.1p00.f006.idx"},
+                    ]
+                }
+            },
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "resolution", "hours"),
+    [("historical", "1p00", [0]), ("forward", "0p25", [0, 6])],
+)
+def test_sns_filter_policy_follows_mode_and_resolution(mode, resolution, hours):
+    keys = sns_filter_policy(mode, resolution)["Records"]["s3"]["object"]["key"]
+    assert keys == [
+        {"wildcard": f"gdas.*.pgrb2.{resolution}.f{h:03d}.idx"} for h in hours
+    ]
+
+
+def test_sns_filter_policy_rejects_unknown_resolution():
+    with pytest.raises(ValueError, match="resolution"):
+        sns_filter_policy(resolution="0p50")
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [
+        ("gdas.20261210/12/atmos/gdas.t12z.pgrb2.1p00.f000.idx", True),
+        ("gdas.20261210/18/atmos/gdas.t18z.pgrb2.1p00.f006.idx", True),
+        ("gdas.20261210/12/atmos/gdas.t12z.pgrb2.1p00.f000", False),
+        ("gdas.20261210/12/atmos/gdas.t12z.pgrb2.1p00.f003.idx", False),
+        ("gdas.20261210/12/atmos/gdas.t12z.pgrb2b.1p00.f000.idx", False),
+        ("gdas.20261210/12/atmos/gdas.t12z.pgrb2.0p25.f000.idx", False),
+        ("gfs.20261210/12/atmos/gfs.t12z.pgrb2.1p00.f000.idx", False),
+        ("gfs.20261210/12/atmos/gfs.t12z.pgrb2b.1p00.f120.idx", False),
+    ],
+)
+def test_sns_filter_policy_keys(key, expected):
+    assert policy_matches(sns_filter_policy(), key) is expected
+
+
+def test_sns_filter_policy_agrees_with_locate_gdas(s3, put):
+    # every .idx the policy lets through belongs to a GRIB file that locate_gdas finds
+    key = "gdas.20261210/18/atmos/gdas.t18z.pgrb2.1p00.f006"
+    put({key: b"g", key + ".idx": b"i"})
+    assert policy_matches(sns_filter_policy(), key + ".idx")
+    assert locate_gdas([GdasFile(iso("2026-12-10T18:00Z"), 6)], s3) == [key]

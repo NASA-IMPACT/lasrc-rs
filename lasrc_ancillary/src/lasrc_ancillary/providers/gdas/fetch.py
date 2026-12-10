@@ -14,13 +14,14 @@ import datetime as dt
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, get_args
+from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
 from lasrc_ancillary.acquisition import to_utc
 from lasrc_ancillary.providers.gdas.cycles import (
     GdasFile,
     Mode,
     PairMode,
+    forecast_hours,
     gdas_cycles,
     gdas_files,
 )
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
 NODD_BUCKET = "noaa-gfs-bdp-pds"
+# SNS topic for new objects in the NODD bucket, one message per object
+NODD_TOPIC_ARN = "arn:aws:sns:us-east-1:123901341784:NewGFSObject"
 Resolution = Literal["1p00", "0p25"]
 RESOLUTIONS: tuple[Resolution, ...] = get_args(Resolution)
 VARIABLES = ("PWAT", "TOZNE")
@@ -45,6 +48,31 @@ def _name_pattern(
     if resolution == "1p00":
         forms.append(rf"pgrbf{forecast_hour:02d}\.grib2")
     return re.compile(rf"^gdas1?\.t{hh}z\.(?:{'|'.join(forms)})$")
+
+
+def sns_filter_policy(
+    mode: Mode = "auto", resolution: Resolution = "1p00"
+) -> dict[str, Any]:
+    """SNS filter policy that passes the events of the GDAS files ``mode`` can use.
+
+    Use it on a subscription to ``NODD_TOPIC_ARN`` with ``FilterPolicyScope`` ``MessageBody``.
+    It matches the ``.idx`` inventory of each file. NOAA writes the inventory after the GRIB
+    file, so ``fetch_gdas`` can range-request the file when the event arrives. It matches the
+    current key layout. Events exist only for new objects.
+    """
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"resolution must be one of {RESOLUTIONS}, got {resolution!r}")
+
+    keys = [
+        {"wildcard": f"gdas.*.pgrb2.{resolution}.f{hour:03d}.idx"}
+        for hour in forecast_hours(mode)
+    ]
+    return {
+        "Records": {
+            "eventName": [{"prefix": "ObjectCreated:"}],
+            "s3": {"object": {"key": keys}},
+        }
+    }
 
 
 def _list_keys(s3_client: S3Client, bucket: str, prefix: str) -> list[str]:

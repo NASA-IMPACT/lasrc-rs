@@ -80,6 +80,14 @@ def _pair_modes(mode: Mode) -> tuple[PairMode, ...]:
     raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
 
 
+def forecast_hours(mode: Mode) -> tuple[int, ...]:
+    """The forecast hours of every file a mode can use, sorted."""
+    cycle = dt.datetime(2000, 1, 1, tzinfo=dt.UTC)
+    return tuple(
+        sorted({f.forecast_hour for m in _pair_modes(mode) for f in _pair(cycle, m)})
+    )
+
+
 def gdas_files(
     acquisition_time: dt.datetime, mode: Mode
 ) -> dict[PairMode, tuple[GdasFile, GdasFile]]:

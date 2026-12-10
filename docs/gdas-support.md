@@ -506,6 +506,10 @@ The orchestration layer then:
    delay, since publishing times vary. In `auto` that is usually the forward list. The historical list still triggers
    a granule whose `cycle1` `f006` is missing.
 
+For S3 events, subscribe to the bucket's SNS topic, `NODD_TOPIC_ARN`
+(`arn:aws:sns:us-east-1:123901341784:NewGFSObject`). Use the filter policy from `sns_filter_policy`. It passes the
+`.idx` file of each GDAS file the mode uses. NOAA writes the `.idx` file after the GRIB file.
+
 Waiting for all the files in the window is conservative. A granule whose window spans a boundary waits up to 6 hours
 longer than it needs to, but the processing layer almost never has to retry.
 
