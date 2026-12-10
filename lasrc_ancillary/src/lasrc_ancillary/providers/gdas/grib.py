@@ -1,4 +1,4 @@
-"""Read and check the PWAT and TOZNE fields of a GDAS 0-hour GRIB2 file.
+"""Read and check the PWAT and TOZNE fields of a GDAS 0-hour or 6 hour forecast GRIB2 file.
 
 Uses the GDAL GRIB driver bundled with rasterio. GDAL reports the GDAS grid points as pixel
 centers, with the grid shifted to start at longitude -180.
@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+
+from lasrc_ancillary.providers.gdas.cycles import FORECAST_HOURS, GdasFile
 
 # grid spacing in degrees -> (rows, columns)
 GRIDS = {1.0: (181, 360), 0.25: (721, 1440)}
@@ -24,6 +26,15 @@ class GdasField:
     pwat: np.ndarray
     tozne: np.ndarray
     source: str
+    forecast_hour: int = 0
+
+    @property
+    def reference_time(self) -> dt.datetime:
+        return self.valid_time - dt.timedelta(hours=self.forecast_hour)
+
+    @property
+    def file(self) -> GdasFile:
+        return GdasFile(self.reference_time, self.forecast_hour)
 
 
 def read_gdas(path: Path) -> GdasField:
@@ -42,18 +53,28 @@ def read_gdas(path: Path) -> GdasField:
                 raise ValueError(
                     f"{name}: expected one {element} band at {LEVEL}, found {len(found)}"
                 )
-        valid = set()
+        allowed = {str(h * 3600) for h in FORECAST_HOURS}
+        times = set()
         for element, (i,) in bands.items():
             tags = ds.tags(i)
-            if tags.get("GRIB_FORECAST_SECONDS") != "0":
+            forecast = tags.get("GRIB_FORECAST_SECONDS")
+            if forecast is None or forecast not in allowed:
                 raise ValueError(
-                    f"{name}: {element} forecast seconds is "
-                    f"{tags.get('GRIB_FORECAST_SECONDS')}, expected 0 (0-hour forecast)"
+                    f"{name}: {element} forecast seconds is {forecast}, expected one of "
+                    f"{sorted(allowed, key=int)} (0-hour or 6 hour forecast)"
                 )
-
-            valid.add(int(tags["GRIB_VALID_TIME"]))
-        if len(valid) != 1:
-            raise ValueError(f"{name}: PWAT and TOZNE have different valid time")
+            valid, reference = int(tags["GRIB_VALID_TIME"]), int(tags["GRIB_REF_TIME"])
+            if valid - reference != int(forecast):
+                raise ValueError(
+                    f"{name}: {element} reference time {reference} is not its valid time "
+                    f"{valid} minus forecast seconds {forecast}"
+                )
+            times.add((valid, int(forecast)))
+        if len(times) != 1:
+            raise ValueError(
+                f"{name}: PWAT and TOZNE have different valid times or forecast hours"
+            )
+        valid, seconds = times.pop()
 
         t = ds.transform
         step = t.a
@@ -79,10 +100,11 @@ def read_gdas(path: Path) -> GdasField:
 
     nrows, ncols = GRIDS[step]
     return GdasField(
-        valid_time=dt.datetime.fromtimestamp(valid.pop(), tz=dt.UTC),
+        valid_time=dt.datetime.fromtimestamp(valid, tz=dt.UTC),
         lat=90.0 - step * np.arange(nrows),
         lon=-180.0 + step * np.arange(ncols),
         pwat=pwat,
         tozne=tozne,
         source=str(path),
+        forecast_hour=seconds // 3600,
     )
