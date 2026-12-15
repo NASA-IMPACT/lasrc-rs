@@ -55,7 +55,7 @@ column multiplies the count by a guessed per-operation cost, so use it only for 
 | `aero_avg_failed_sentinel` pass 1: 61 x 61 window per pixel | S2 | ~449B neighbor visits | 300-600 |
 | Final correction: `atmcorlamb2_new` for 12 bands | S2 | ~1.45B calls | 50-100 |
 | Aerosol retrieval: 6 x 6 windows, 1830 x 1830 | S2 | 3.35M windows, ~0.5-1B `atm_corr` calls | 20-50 |
-| `aerosol_interp_sentinel`: 6 x 6 writes per pixel, **serial** | S2 | ~4.3B writes | 5-15 |
+| `aerosol_interp_sentinel`: ~3 writes per pixel away from fill, **serial** | S2 | ~0.36B writes | ~3 (measured, synthetic scene) |
 | Aerosol retrieval: 3 x 3 windows | Landsat | ~6.6M windows, ~1-2B `atm_corr` calls | 40-100 |
 | Final correction: `atmcorlamb2_new` for 7 bands, plus `clim_sr` | Landsat | up to ~416M calls | 20-40 |
 

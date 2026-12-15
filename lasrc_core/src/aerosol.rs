@@ -576,6 +576,22 @@ pub fn fix_invalid_aerosols(
 /// Bilinear interpolation of aerosol from window UL corners for Sentinel-2.
 ///
 /// Ported from `aerosol_interp_sentinel()` in C `aero_interp.c:527-637`.
+///
+/// Like C, each non-fill pixel in scan order acts as the UL corner `q` of an
+/// `aero_window` x `aero_window` window. It reads only its own pixel and the
+/// UL corners one window to the right, below, and diagonally. Every write
+/// that a later window overwrites before any read is skipped, so the result
+/// is the same as C's full serial scan. For target `q + (a, b)`:
+///
+/// - `(0, 0)`, `(0, 1)` and `(1, 0)` are always written. They are final or
+///   read later.
+/// - Other targets with `b >= 1` are overwritten by the UL at `(l, s + 1)`,
+///   the next one in scan order, if it is not fill.
+/// - Targets with `b == 0` and `a >= 2` are overwritten by the first non-fill
+///   UL in row `l + 1`, columns `s - aero_window + 1 ..= s`. Nothing reads
+///   them before that.
+///
+/// Away from fill this writes 3 pixels per window instead of 36.
 pub fn aerosol_interp_sentinel(
     aero_window: usize,
     qaband: &[u16],
@@ -584,74 +600,116 @@ pub fn aerosol_interp_sentinel(
     nlines: usize,
     nsamps: usize,
 ) {
+    let is_fill = |pix: usize| crate::constants::is_fill_pixel(qaband[pix]);
     let sq_aero_win = (aero_window * aero_window) as f32;
+    let interp = SentinelInterp {
+        aero_window,
+        nlines,
+        nsamps,
+        sq_aero_win,
+    };
 
     for line in 0..nlines {
-        let awline = line + aero_window;
-
         for samp in 0..nsamps {
-            let curr_pix = line * nsamps + samp;
-
-            // Skip fill
-            if crate::constants::is_fill_pixel(qaband[curr_pix]) {
+            if is_fill(line * nsamps + samp) {
                 continue;
             }
 
-            let awsamp = samp + aero_window;
+            // Own pixel first: later targets read its new value
+            interp.write(taero, qaband, line, samp, line, samp);
 
-            // Pixel indices for the 4 UL corners
-            let next_samp_pix = line * nsamps + awsamp;
-            let next_line_pix = awline * nsamps + samp;
-            let next_line_samp_pix = awline * nsamps + awsamp;
+            let right_ul_valid = samp + 1 < nsamps && !is_fill(line * nsamps + samp + 1);
+            let below_ul_valid = line + 1 < nlines && {
+                let row = (line + 1) * nsamps;
+                (samp.saturating_sub(aero_window - 1)..=samp).any(|s| !is_fill(row + s))
+            };
 
-            // Loop through NxN window with current pixel as UL
-            for iline in line..awline {
-                if iline >= nlines {
-                    continue;
-                }
-                let awline_iline = (awline - iline) as f32;
-                let iline_line = (iline - line) as f32;
+            // Column b == 0
+            let a_end = if below_ul_valid { 2 } else { aero_window };
+            for iline in line + 1..(line + a_end).min(nlines) {
+                interp.write(taero, qaband, line, samp, iline, samp);
+            }
 
-                for isamp in samp..awsamp {
-                    if isamp >= nsamps {
-                        continue;
+            // Columns b >= 1
+            if right_ul_valid {
+                interp.write(taero, qaband, line, samp, line, samp + 1);
+            } else {
+                for iline in line..(line + aero_window).min(nlines) {
+                    for isamp in samp + 1..(samp + aero_window).min(nsamps) {
+                        interp.write(taero, qaband, line, samp, iline, isamp);
                     }
-
-                    let curr_win_pix = iline * nsamps + isamp;
-                    if crate::constants::is_fill_pixel(qaband[curr_win_pix]) {
-                        continue;
-                    }
-
-                    let awsamp_isamp = (awsamp - isamp) as f32;
-                    let isamp_samp = (isamp - samp) as f32;
-
-                    // Start with contribution from current UL corner
-                    let mut val = taero[curr_pix] * awline_iline * awsamp_isamp;
-
-                    // Add contributions from surrounding UL corners based on edge cases
-                    if awline < nlines && awsamp < nsamps {
-                        val += isamp_samp * awline_iline * taero[next_samp_pix]
-                            + awsamp_isamp * iline_line * taero[next_line_pix]
-                            + isamp_samp * iline_line * taero[next_line_samp_pix];
-                    } else if awline >= nlines && awsamp < nsamps {
-                        val += isamp_samp * awline_iline * taero[next_samp_pix]
-                            + awsamp_isamp * iline_line * taero[curr_pix]
-                            + isamp_samp * iline_line * taero[next_samp_pix];
-                    } else if awline < nlines && awsamp >= nsamps {
-                        val += isamp_samp * awline_iline * taero[curr_pix]
-                            + awsamp_isamp * iline_line * taero[next_line_pix]
-                            + isamp_samp * iline_line * taero[next_line_pix];
-                    } else {
-                        // Both awline >= nlines and awsamp >= nsamps
-                        val += isamp_samp * awline_iline * taero[curr_pix]
-                            + awsamp_isamp * iline_line * taero[curr_pix]
-                            + isamp_samp * iline_line * taero[curr_pix];
-                    }
-
-                    taero[curr_win_pix] = val / sq_aero_win;
                 }
             }
         }
+    }
+}
+
+/// Scene constants for `aerosol_interp_sentinel`.
+struct SentinelInterp {
+    aero_window: usize,
+    nlines: usize,
+    nsamps: usize,
+    sq_aero_win: f32,
+}
+
+impl SentinelInterp {
+    /// Write the value that the window with UL `(line, samp)` gives target
+    /// `(iline, isamp)`, unless the target is out of range or fill.
+    #[inline(always)]
+    fn write(
+        &self,
+        taero: &mut [f32],
+        qaband: &[u16],
+        line: usize,
+        samp: usize,
+        iline: usize,
+        isamp: usize,
+    ) {
+        let (nlines, nsamps) = (self.nlines, self.nsamps);
+        if iline >= nlines || isamp >= nsamps {
+            return;
+        }
+        let curr_win_pix = iline * nsamps + isamp;
+        if crate::constants::is_fill_pixel(qaband[curr_win_pix]) {
+            return;
+        }
+
+        let awline = line + self.aero_window;
+        let awsamp = samp + self.aero_window;
+        let curr_pix = line * nsamps + samp;
+        let next_samp_pix = line * nsamps + awsamp;
+        let next_line_pix = awline * nsamps + samp;
+        let next_line_samp_pix = awline * nsamps + awsamp;
+
+        let awline_iline = (awline - iline) as f32;
+        let iline_line = (iline - line) as f32;
+        let awsamp_isamp = (awsamp - isamp) as f32;
+        let isamp_samp = (isamp - samp) as f32;
+
+        // Start with contribution from current UL corner
+        let mut val = taero[curr_pix] * awline_iline * awsamp_isamp;
+
+        // Add contributions from surrounding UL corners based on edge cases
+        if awline < nlines && awsamp < nsamps {
+            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                + awsamp_isamp * iline_line * taero[next_line_pix]
+                + isamp_samp * iline_line * taero[next_line_samp_pix];
+        } else if awline >= nlines && awsamp < nsamps {
+            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                + awsamp_isamp * iline_line * taero[curr_pix]
+                + isamp_samp * iline_line * taero[next_samp_pix];
+        } else if awline < nlines && awsamp >= nsamps {
+            val += isamp_samp * awline_iline * taero[curr_pix]
+                + awsamp_isamp * iline_line * taero[next_line_pix]
+                + isamp_samp * iline_line * taero[next_line_pix];
+        } else {
+            // Both awline >= nlines and awsamp >= nsamps
+            val += isamp_samp * awline_iline * taero[curr_pix]
+                + awsamp_isamp * iline_line * taero[curr_pix]
+                + isamp_samp * iline_line * taero[curr_pix];
+        }
+
+        taero[curr_win_pix] = val / self.sq_aero_win;
     }
 }
 
@@ -1198,6 +1256,145 @@ mod tests {
         );
         // Landsat never sets IPFLAG_FIXED — but taero should be filled
         assert!(taero[bad_pix] > 0.0, "Should have filled value");
+    }
+
+    /// C `aerosol_interp_sentinel` full serial scan, as reference for
+    /// `aerosol_interp_sentinel`.
+    #[allow(clippy::needless_range_loop)]
+    fn aerosol_interp_sentinel_serial(
+        aero_window: usize,
+        qaband: &[u16],
+        _ipflag: &mut [u8],
+        taero: &mut [f32],
+        nlines: usize,
+        nsamps: usize,
+    ) {
+        let sq_aero_win = (aero_window * aero_window) as f32;
+
+        for line in 0..nlines {
+            let awline = line + aero_window;
+
+            for samp in 0..nsamps {
+                let curr_pix = line * nsamps + samp;
+
+                // Skip fill
+                if crate::constants::is_fill_pixel(qaband[curr_pix]) {
+                    continue;
+                }
+
+                let awsamp = samp + aero_window;
+
+                // Pixel indices for the 4 UL corners
+                let next_samp_pix = line * nsamps + awsamp;
+                let next_line_pix = awline * nsamps + samp;
+                let next_line_samp_pix = awline * nsamps + awsamp;
+
+                // Loop through NxN window with current pixel as UL
+                for iline in line..awline {
+                    if iline >= nlines {
+                        continue;
+                    }
+                    let awline_iline = (awline - iline) as f32;
+                    let iline_line = (iline - line) as f32;
+
+                    for isamp in samp..awsamp {
+                        if isamp >= nsamps {
+                            continue;
+                        }
+
+                        let curr_win_pix = iline * nsamps + isamp;
+                        if crate::constants::is_fill_pixel(qaband[curr_win_pix]) {
+                            continue;
+                        }
+
+                        let awsamp_isamp = (awsamp - isamp) as f32;
+                        let isamp_samp = (isamp - samp) as f32;
+
+                        // Start with contribution from current UL corner
+                        let mut val = taero[curr_pix] * awline_iline * awsamp_isamp;
+
+                        // Add contributions from surrounding UL corners based on edge cases
+                        if awline < nlines && awsamp < nsamps {
+                            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                                + awsamp_isamp * iline_line * taero[next_line_pix]
+                                + isamp_samp * iline_line * taero[next_line_samp_pix];
+                        } else if awline >= nlines && awsamp < nsamps {
+                            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                                + awsamp_isamp * iline_line * taero[curr_pix]
+                                + isamp_samp * iline_line * taero[next_samp_pix];
+                        } else if awline < nlines && awsamp >= nsamps {
+                            val += isamp_samp * awline_iline * taero[curr_pix]
+                                + awsamp_isamp * iline_line * taero[next_line_pix]
+                                + isamp_samp * iline_line * taero[next_line_pix];
+                        } else {
+                            // Both awline >= nlines and awsamp >= nsamps
+                            val += isamp_samp * awline_iline * taero[curr_pix]
+                                + awsamp_isamp * iline_line * taero[curr_pix]
+                                + isamp_samp * iline_line * taero[curr_pix];
+                        }
+
+                        taero[curr_win_pix] = val / sq_aero_win;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_aerosol_interp_sentinel_matches_serial_scan() {
+        let mut rng = XorShift(0xd1b54a32d192ed03);
+        let sizes = [
+            (1, 1),
+            (1, 20),
+            (20, 1),
+            (7, 7),
+            (13, 17),
+            (36, 36),
+            (41, 50),
+        ];
+        for &aero_window in &[6usize, 3, 2] {
+            for &(nlines, nsamps) in &sizes {
+                for &fill_frac in &[0.0f32, 0.05, 0.3, 0.8] {
+                    let npix = nlines * nsamps;
+                    let mut qa: Vec<u16> = (0..npix)
+                        .map(|_| if rng.next_f32() < fill_frac { 1 } else { 0 })
+                        .collect();
+                    // A fill block, so windows see fill at the edges and inside
+                    if nlines > 8 && nsamps > 8 {
+                        for l in 3..8 {
+                            qa[l * nsamps + 4..l * nsamps + 8].fill(1);
+                        }
+                    }
+                    let mut taero: Vec<f32> = (0..npix).map(|_| rng.next_f32()).collect();
+                    let mut ipflag = vec![0u8; npix];
+                    let mut want = taero.clone();
+                    aerosol_interp_sentinel_serial(
+                        aero_window,
+                        &qa,
+                        &mut ipflag,
+                        &mut want,
+                        nlines,
+                        nsamps,
+                    );
+                    aerosol_interp_sentinel(
+                        aero_window,
+                        &qa,
+                        &mut ipflag,
+                        &mut taero,
+                        nlines,
+                        nsamps,
+                    );
+                    let same = want
+                        .iter()
+                        .zip(&taero)
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(
+                        same,
+                        "taero differs for {nlines}x{nsamps}, window {aero_window}, fill {fill_frac}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
