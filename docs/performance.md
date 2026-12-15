@@ -217,7 +217,7 @@ it costs the same wall clock on any core count.
 
 ### 8. Input and output
 
-- **Band reads:** `read_sentinel_safe` decodes 13 JP2 files one at a time. Try a thread pool, since
+- **Band reads:** `lasrc.sentinel.read_scene` decodes 13 JP2 files one at a time. Try a thread pool, since
   rasterio releases the GIL during reads. Check how many threads GDAL already uses for each decode
   first, because nothing in this repo sets `GDAL_NUM_THREADS`.
 - **Band writes:** `write_espa_output` writes files one at a time. It could write them in parallel,
@@ -283,7 +283,7 @@ the core count (see the [roadmap](roadmap.md#2-lower-compute-cost)).
 
 ### 14. Remaining serial sections
 
-These still run serially: `aerosol_interp_sentinel`, `ipflag_expand_failed_sentinel`, the result
+These still run serially: `aerosol_interp_sentinel`, the result
 scatter after retrieval, `fix_invalid_aerosols`, and the `aero_avg_failed_sentinel` copy-back and
 pass 2. Most are cheap or depend on scan order. Since utilization is already good, expect little
 except from `aerosol_interp_sentinel`, which item 7 addresses. Revisit if item 0 shows otherwise.
@@ -291,8 +291,9 @@ except from `aerosol_interp_sentinel`, which item 7 addresses. Revisit if item 0
 ### 15. ARM builds
 
 Graviton instances are often cheaper for the same throughput. `r6gd` is the Graviton counterpart to
-`r6id`, with local NVMe storage. The Conda workflow publishes only `linux-64`. This depends on the
-whole job, including Fmask and the other HLS steps, and a different libm and CPU would need
+`r6id`, with local NVMe storage. CI publishes the Conda package for `linux-64` and `osx-arm64`,
+and adding `linux-aarch64` is one more entry in its build matrix. Running on Graviton depends on
+the whole job, including Fmask and the other HLS steps, and a different libm and CPU would need
 validation. It is a job-level decision that goes beyond this repo.
 
 ### 16-18. Science-changing options

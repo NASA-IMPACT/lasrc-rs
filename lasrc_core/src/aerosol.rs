@@ -658,55 +658,84 @@ pub fn aerosol_interp_sentinel(
 /// Expand failed aerosol pixels to surrounding area for Sentinel-2.
 ///
 /// Ported from `ipflag_expand_failed_sentinel()` in C `aero_interp.c:658-722`.
+///
+/// C marks FAILED_TMP on every non-fill, non-water pixel within
+/// `HALF_EXPAND_WIN` of a FAILED pixel, then turns every FAILED_TMP bit into
+/// FAILED. The marking pass only reads bits it never writes, so the result
+/// does not depend on scan order. Here it is computed as a separable
+/// dilation of the FAILED mask, with rows in parallel. The output is the
+/// same as C's serial scan, including for FAILED_TMP bits set on input.
 pub fn ipflag_expand_failed_sentinel(ipflag: &mut [u8], nlines: usize, nsamps: usize) {
-    let half_win = HALF_EXPAND_WIN as isize;
+    let failed = 1u8 << IPFLAG_FAILED;
+    let tmp = 1u8 << IPFLAG_FAILED_TMP;
+    let skip = (1u8 << IPFLAG_FILL) | (1u8 << IPFLAG_WATER);
+    let half_win = HALF_EXPAND_WIN;
+    if nlines == 0 || nsamps == 0 {
+        return;
+    }
 
-    // Pass 1: Mark surrounding pixels with FAILED_TMP
-    for line in 0..nlines {
-        for samp in 0..nsamps {
-            let curr_pix = line * nsamps + samp;
-
-            // Only expand from FAILED pixels
-            if ipflag[curr_pix] & (1u8 << IPFLAG_FAILED) == 0 {
-                continue;
+    // Row-wise dilation: near[s] = 1 if the row has a FAILED pixel within
+    // half_win samples of s. Empty rows are marked so the column pass can
+    // skip them.
+    let mut near = vec![0u8; nlines * nsamps];
+    let row_any: Vec<bool> = near
+        .par_chunks_mut(nsamps)
+        .zip(ipflag.par_chunks(nsamps))
+        .map(|(near_row, flag_row)| {
+            let mut last_failed: Option<usize> = None;
+            let mut any = false;
+            // Forward: nearest FAILED at or left of s
+            for (s, &f) in flag_row.iter().enumerate() {
+                if f & failed != 0 {
+                    last_failed = Some(s);
+                    any = true;
+                }
+                if last_failed.is_some_and(|l| s - l <= half_win) {
+                    near_row[s] = 1;
+                }
             }
+            if any {
+                // Backward: nearest FAILED right of s
+                let mut next_failed: Option<usize> = None;
+                for s in (0..nsamps).rev() {
+                    if flag_row[s] & failed != 0 {
+                        next_failed = Some(s);
+                    }
+                    if next_failed.is_some_and(|n| n - s <= half_win) {
+                        near_row[s] = 1;
+                    }
+                }
+            }
+            any
+        })
+        .collect();
 
-            for iline in -half_win..=half_win {
-                let win_line = line as isize + iline;
-                if win_line < 0 || win_line >= nlines as isize {
+    // Column-wise dilation and flag update, one output row per task
+    ipflag.par_chunks_mut(nsamps).enumerate().for_each_init(
+        || vec![0u8; nsamps],
+        |acc, (line, flag_row)| {
+            let lo = line.saturating_sub(half_win);
+            let hi = (line + half_win).min(nlines - 1);
+            acc.fill(0);
+            let mut any = false;
+            for l in lo..=hi {
+                if !row_any[l] {
                     continue;
                 }
-                for isamp in -half_win..=half_win {
-                    let win_samp = samp as isize + isamp;
-                    if win_samp < 0 || win_samp >= nsamps as isize {
-                        continue;
-                    }
-
-                    let curr_win_pix = win_line as usize * nsamps + win_samp as usize;
-                    // Skip fill, water, and already-temp-failed pixels
-                    if ipflag[curr_win_pix] & (1u8 << IPFLAG_FILL) != 0 {
-                        continue;
-                    }
-                    if ipflag[curr_win_pix] & (1u8 << IPFLAG_WATER) != 0 {
-                        continue;
-                    }
-                    if ipflag[curr_win_pix] & (1u8 << IPFLAG_FAILED_TMP) != 0 {
-                        continue;
-                    }
-                    ipflag[curr_win_pix] |= 1u8 << IPFLAG_FAILED_TMP;
+                any = true;
+                let near_row = &near[l * nsamps..(l + 1) * nsamps];
+                for (a, &n) in acc.iter_mut().zip(near_row) {
+                    *a |= n;
                 }
             }
-        }
-    }
-
-    // Pass 2: Convert FAILED_TMP to FAILED and clear TMP bit
-    let npixels = nlines * nsamps;
-    for pix in 0..npixels {
-        if ipflag[pix] & (1u8 << IPFLAG_FAILED_TMP) != 0 {
-            ipflag[pix] |= 1u8 << IPFLAG_FAILED;
-            ipflag[pix] &= !(1u8 << IPFLAG_FAILED_TMP);
-        }
-    }
+            for (s, f) in flag_row.iter_mut().enumerate() {
+                let marked = any && acc[s] != 0 && *f & skip == 0;
+                if marked || *f & tmp != 0 {
+                    *f = (*f | failed) & !tmp;
+                }
+            }
+        },
+    );
 }
 
 /// Average aerosol values for failed Sentinel-2 pixels.
@@ -1193,6 +1222,83 @@ mod tests {
         assert!(taero[pix33] > 0.0, "Interior pixel should be interpolated");
         // UL corner should keep its value (after self-interpolation)
         assert!((taero[0] - 0.1).abs() < 0.01);
+    }
+
+    /// C `ipflag_expand_failed_sentinel` serial scan, as reference for the
+    /// parallel `ipflag_expand_failed_sentinel`.
+    fn ipflag_expand_failed_serial(ipflag: &mut [u8], nlines: usize, nsamps: usize) {
+        let half_win = HALF_EXPAND_WIN as isize;
+        for line in 0..nlines {
+            for samp in 0..nsamps {
+                if ipflag[line * nsamps + samp] & (1u8 << IPFLAG_FAILED) == 0 {
+                    continue;
+                }
+                for iline in -half_win..=half_win {
+                    let wl = line as isize + iline;
+                    if wl < 0 || wl >= nlines as isize {
+                        continue;
+                    }
+                    for isamp in -half_win..=half_win {
+                        let ws = samp as isize + isamp;
+                        if ws < 0 || ws >= nsamps as isize {
+                            continue;
+                        }
+                        let p = wl as usize * nsamps + ws as usize;
+                        if ipflag[p] & (1u8 << IPFLAG_FILL) != 0
+                            || ipflag[p] & (1u8 << IPFLAG_WATER) != 0
+                            || ipflag[p] & (1u8 << IPFLAG_FAILED_TMP) != 0
+                        {
+                            continue;
+                        }
+                        ipflag[p] |= 1u8 << IPFLAG_FAILED_TMP;
+                    }
+                }
+            }
+        }
+        for f in ipflag.iter_mut() {
+            if *f & (1u8 << IPFLAG_FAILED_TMP) != 0 {
+                *f |= 1u8 << IPFLAG_FAILED;
+                *f &= !(1u8 << IPFLAG_FAILED_TMP);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ipflag_expand_failed_sentinel_matches_serial_scan() {
+        let mut rng = XorShift(0x2545f4914f6cdd1d);
+        for &(nlines, nsamps) in &[(1, 1), (1, 40), (40, 1), (10, 7), (61, 53), (80, 97)] {
+            for &failed_frac in &[0.0f32, 0.002, 0.02, 0.3] {
+                let npix = nlines * nsamps;
+                let mut ipflag: Vec<u8> = (0..npix)
+                    .map(|_| {
+                        let mut f = 0u8;
+                        if rng.next_f32() < 0.1 {
+                            f |= 1 << IPFLAG_FILL;
+                        }
+                        if rng.next_f32() < 0.2 {
+                            f |= 1 << IPFLAG_WATER;
+                        }
+                        if rng.next_f32() < 0.3 {
+                            f |= 1 << IPFLAG_CLEAR;
+                        }
+                        if rng.next_f32() < 0.05 {
+                            f |= 1 << IPFLAG_FAILED_TMP;
+                        }
+                        if rng.next_f32() < failed_frac {
+                            f |= 1 << IPFLAG_FAILED;
+                        }
+                        f
+                    })
+                    .collect();
+                let mut want = ipflag.clone();
+                ipflag_expand_failed_serial(&mut want, nlines, nsamps);
+                ipflag_expand_failed_sentinel(&mut ipflag, nlines, nsamps);
+                assert_eq!(
+                    want, ipflag,
+                    "ipflag differs for {nlines}x{nsamps}, failed {failed_frac}"
+                );
+            }
+        }
     }
 
     #[test]
