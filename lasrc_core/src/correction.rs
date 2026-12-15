@@ -2050,21 +2050,21 @@ pub fn compute_sentinel_surface_reflectance(
 
     // Scale aerosol to int16
     let aero_mult_f32 = MULT_FACTOR_AERO as f32;
-    let aerosol = Array2::from_shape_fn((nlines, nsamps), |(i, j)| {
-        let pix = i * nsamps + j;
-        if is_fill_pixel(qaband[pix]) {
-            AERO_FILL
-        } else {
-            let tmpf = taero[pix] * aero_mult_f32;
-            tmpf.round().clamp(0.0, 5000.0) as i16
-        }
+    let mut aerosol_out = vec![AERO_FILL; npix];
+    pool.install(|| {
+        aerosol_out
+            .par_iter_mut()
+            .zip(taero.par_iter().zip(qaband.par_iter()))
+            .for_each(|(o, (&aero, &qa))| {
+                if !is_fill_pixel(qa) {
+                    *o = (aero * aero_mult_f32).round().clamp(0.0, 5000.0) as i16;
+                }
+            });
     });
+    let aerosol =
+        Array2::from_shape_vec((nlines, nsamps), aerosol_out).expect("aerosol size matches scene");
 
-    // Build QA output
-    let qa = Array2::from_shape_fn((nlines, nsamps), |(i, j)| {
-        let pix = i * nsamps + j;
-        ipflag[pix]
-    });
+    let qa = Array2::from_shape_vec((nlines, nsamps), ipflag).expect("ipflag size matches scene");
 
     SurfaceReflectanceResult {
         sr_bands,
