@@ -52,7 +52,8 @@ column multiplies the count by a guessed per-operation cost, so use it only for 
 
 | Step | Sensor | Count | Guessed core-seconds |
 |---|---|---|---|
-| `aero_avg_failed_sentinel` pass 1: 61 x 61 window per pixel | S2 | ~449B neighbor visits | 300-600 |
+| `aero_avg_failed_sentinel` pass 1: 61 x 61 window only at FAILED pixels and near pass 2 pixels | S2 | scene dependent | ~1 on a clear 5490 x 5490 scene |
+| `aero_avg_failed_sentinel` pass 2: 61 x 61 window per unfilled pixel, **serial** | S2 | ~22B visits for a 2500 x 2500 FAILED block | ~40 on that block |
 | Final correction: `atmcorlamb2_new` for 12 bands | S2 | ~1.45B calls | 50-100 |
 | Aerosol retrieval: 6 x 6 windows, 1830 x 1830 | S2 | 3.35M windows, ~0.5-1B `atm_corr` calls | 20-50 |
 | `aerosol_interp_sentinel`: ~3 writes per pixel away from fill, **serial** | S2 | ~0.36B writes | ~3 (measured, synthetic scene) |
