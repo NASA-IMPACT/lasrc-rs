@@ -41,6 +41,9 @@ requirements:
   build:
     # conda's rust has no rustup, so rust-toolchain.toml is ignored; keep this floor in sync
     - rust >=1.96
+    # Its strong run export makes the solver refuse CPUs below x86-64-v3. It sets no Rust flags.
+    - if: x86_64
+      then: x86_64-microarch-level ==3
   host:
     - python 3.13.*
     - pip
