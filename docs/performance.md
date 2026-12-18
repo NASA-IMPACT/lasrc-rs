@@ -138,9 +138,12 @@ Local builds (`uv sync`, `cargo`) do not set it.
 - **Outputs should not change.** Rust does not fuse `a * b + c` into FMA unless `mul_add` is called,
   and it does not reorder floating-point sums. The v3 build contains no FMA instructions. The
   toolchain change still touches numerics. Include it in a validation run.
-- **Production instances support it.** The binary crashes on CPUs without AVX2. Production runs on
-  `r5d` (Intel Skylake-SP and Cascade Lake) and will likely add `r6id` (Intel Ice Lake). Both have
-  AVX2, so `x86-64-v3` is safe. Recheck this if the fleet adds other instance families.
+- **Production instances support it.** The binary crashes on CPUs without AVX2. The recipe has
+  `x86_64-microarch-level 3` as a build requirement. Conda then refuses to install the package on
+  those CPUs. The check uses the `__archspec` virtual package of the machine that solves the
+  environment. Production runs on `r5d` (Intel Skylake-SP and Cascade Lake) and will likely add
+  `r6id` (Intel Ice Lake). Both have AVX2, so `x86-64-v3` is safe. Recheck this if the fleet adds
+  other instance families.
 - **Leave `x86-64-v4` (AVX-512) for later.** Both instance families support it, but it gains little
   until items 4 and 10 make the hot loops vectorize. Skylake also lowers its clock speed under heavy
   AVX-512 use, so measure on `r5d` before adopting it. Ice Lake is much less affected. A v4 build
