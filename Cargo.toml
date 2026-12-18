@@ -10,3 +10,10 @@ version = "0.1.2"
 [workspace.lints.clippy]
 too_many_arguments = "allow"
 needless_range_loop = "allow"
+
+# Fat LTO and one codegen unit let the compiler inline functions across modules and crates.
+# The hot loop calls functions such as atmcorlamb2_new across these boundaries.
+# Do not set panic = "abort". A Rust panic must unwind to become a Python exception.
+[profile.release]
+lto = "fat"
+codegen-units = 1

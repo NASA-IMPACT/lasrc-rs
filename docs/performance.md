@@ -120,27 +120,30 @@ heavy one is not needed.
 
 ### 1. Release profile
 
-The workspace has no `[profile.release]`, so it uses Cargo's defaults. Try `lto = "fat"` and
-`codegen-units = 1`. This is a few lines, costs some build time, and is worth trying first because
-hot calls such as `atmcorlamb2_new` cross modules. Do not use `panic = "abort"`, because a Rust
-panic should stay a Python exception.
+The workspace `[profile.release]` in `Cargo.toml` sets `lto = "fat"` and `codegen-units = 1`.
+Hot calls such as `atmcorlamb2_new` cross modules. Whole-program optimization can inline them.
+The extension build takes about twice as long. Editable installs (`uv sync`) also use this profile.
+Do not use `panic = "abort"`, because a Rust panic should stay a Python exception.
 
 ### 2. Build for `x86-64-v3`
 
-The Conda recipe builds for baseline x86-64 (SSE2). Setting `RUSTFLAGS="-C target-cpu=x86-64-v3"`
-in `conda/recipe.yaml` allows AVX2 auto-vectorization. It should also inline `f32::round`, which
-baseline x86-64 is expected to handle with a `roundf` library call (1.45B calls per S2 scene,
-confirm in the disassembly).
+On x86_64, `conda/recipe.yaml` sets `RUSTFLAGS="-C target-cpu=x86-64-v3"`. This allows AVX2
+auto-vectorization. It also inlines `f32::round`. A baseline x86-64 build calls the `roundf` library
+function for it, about 1.45B times per S2 scene. The v3 build uses the `vroundss` instruction.
+Local builds (`uv sync`, `cargo`) do not set it.
 
 - **Do not expect a large gain alone.** Most hot loops are not written in a form that vectorizes,
   and items 4 and 10 are what unlock that. `powf` also stays in libm, which already selects its own
   CPU variant at runtime.
 - **Outputs should not change.** Rust does not fuse `a * b + c` into FMA unless `mul_add` is called,
-  and it does not reorder floating-point sums. It is still a toolchain change that touches numerics,
-  so include it in a validation run.
-- **Production instances support it.** The binary crashes on CPUs without AVX2. Production runs on
-  `r5d` (Intel Skylake-SP and Cascade Lake) and will likely add `r6id` (Intel Ice Lake). Both have
-  AVX2, so `x86-64-v3` is safe. Recheck this if the fleet adds other instance families.
+  and it does not reorder floating-point sums. The v3 build contains no FMA instructions. The
+  toolchain change still touches numerics. Include it in a validation run.
+- **Production instances support it.** The binary crashes on CPUs without AVX2. The recipe has
+  `x86_64-microarch-level 3` as a build requirement. Conda then refuses to install the package on
+  those CPUs. The check uses the `__archspec` virtual package of the machine that solves the
+  environment. Production runs on `r5d` (Intel Skylake-SP and Cascade Lake) and will likely add
+  `r6id` (Intel Ice Lake). Both have AVX2, so `x86-64-v3` is safe. Recheck this if the fleet adds
+  other instance families.
 - **Leave `x86-64-v4` (AVX-512) for later.** Both instance families support it, but it gains little
   until items 4 and 10 make the hot loops vectorize. Skylake also lowers its clock speed under heavy
   AVX-512 use, so measure on `r5d` before adopting it. Ice Lake is much less affected. A v4 build
