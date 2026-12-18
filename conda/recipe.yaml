@@ -16,6 +16,10 @@ build:
     env:
       SOURCE_DATE_EPOCH: "0"
       MATURIN_PEP517_ARGS: "--locked"
+      # x86-64-v3 enables AVX2 and FMA instructions. The package crashes on CPUs without them.
+      # Rust emits FMA only for explicit mul_add calls. This build gives the same outputs as a
+      # baseline x86-64 build.
+      RUSTFLAGS: ${{ "-C target-cpu=x86-64-v3" if x86_64 else "" }}
     content:
       # maturin would take the version from Cargo.toml, which only changes on release. Pinning it in
       # pyproject.toml (this source copy only) gives the wheel the full version, e.g. X.Y.Z+g<sha>,
