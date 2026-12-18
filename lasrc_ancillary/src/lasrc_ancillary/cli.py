@@ -18,6 +18,7 @@ from botocore.config import Config
 
 from lasrc_ancillary.acquisition import read_acquisition_time
 from lasrc_ancillary.providers.gdas.convert import gdas_to_interchange, prepare_gdas
+from lasrc_ancillary.providers.gdas.cycles import MODES, Mode
 from lasrc_ancillary.providers.gdas.fetch import (
     NODD_BUCKET,
     RESOLUTIONS,
@@ -62,6 +63,19 @@ def main() -> None:
     help="Landsat *_MTL.txt or Sentinel-2 tile MTD_TL.xml to read the time from.",
 )
 @click.option(
+    "--mode",
+    type=click.Choice(MODES),
+    default="auto",
+    show_default=True,
+    envvar="LASRC_ANCILLARY_GDAS_MODE",
+    show_envvar=True,
+    help=(
+        "forward: 0-hour and 6 hour forecast of the cycle before the acquisition (low latency). "
+        "historical: 0-hour of the cycles before and after it. "
+        "auto: historical when published, otherwise forward."
+    ),
+)
+@click.option(
     "--resolution", type=click.Choice(RESOLUTIONS), default="1p00", show_default=True
 )
 @click.option(
@@ -86,6 +100,7 @@ def gdas(
     ctx: click.Context,
     acquisition_time: dt.datetime | None,
     metadata: Path | None,
+    mode: Mode,
     resolution: Resolution,
     bucket: str,
     work_dir: Path | None,
@@ -94,8 +109,8 @@ def gdas(
 ) -> None:
     """GDAS water vapor and ozone as the interchange file for lasrc --wv-oz-hdf.
 
-    GRIB is the two GDAS 0-hour files that bracket the acquisition time. Without them, they are
-    fetched from the bucket.
+    GRIB is the two GDAS files of a forward or historical pair for the acquisition time, which
+    sets the mode (--mode only checks it). Without them, they are fetched from the bucket.
     """
     if (acquisition_time is None) == (metadata is None):
         raise click.UsageError("give exactly one of --acquisition-time or --metadata")
@@ -108,7 +123,10 @@ def gdas(
         acquisition_time = read_acquisition_time(metadata)
 
     if grib:
-        gdas_to_interchange(list(grib), acquisition_time, output)
+        try:
+            gdas_to_interchange(list(grib), acquisition_time, output, mode=mode)
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
         return
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -120,6 +138,7 @@ def gdas(
                 output,
                 s3_client=default_s3_client(),
                 work_dir=work,
+                mode=mode,
                 resolution=resolution,
                 bucket=bucket,
                 now=(ctx.obj or {}).get("now"),

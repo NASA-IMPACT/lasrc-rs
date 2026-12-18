@@ -1,4 +1,4 @@
-"""Find and fetch GDAS 0-hour files on the NOAA Open Data Dissemination (NODD) bucket.
+"""Find and fetch GDAS files on the NOAA Open Data Dissemination (NODD) bucket.
 
 The orchestration decides when to run from the granule ID (``lasrc_ancillary.acquisition`` and
 ``find_gdas``). The processing job works from the exact acquisition time and picks its own files
@@ -14,29 +14,65 @@ import datetime as dt
 import re
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Self, get_args
+from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
 from lasrc_ancillary.acquisition import to_utc
-from lasrc_ancillary.providers.gdas.cycles import gdas_cycles
+from lasrc_ancillary.providers.gdas.cycles import (
+    GdasFile,
+    Mode,
+    PairMode,
+    forecast_hours,
+    gdas_cycles,
+    gdas_files,
+)
 
 if TYPE_CHECKING:
     from mypy_boto3_s3 import S3Client
 
 NODD_BUCKET = "noaa-gfs-bdp-pds"
+# SNS topic for new objects in the NODD bucket, one message per object
+NODD_TOPIC_ARN = "arn:aws:sns:us-east-1:123901341784:NewGFSObject"
 Resolution = Literal["1p00", "0p25"]
 RESOLUTIONS: tuple[Resolution, ...] = get_args(Resolution)
 VARIABLES = ("PWAT", "TOZNE")
 RETRY_CUTOFF = dt.timedelta(hours=24)
 
 
-def _name_pattern(hh: str, resolution: Resolution) -> re.Pattern[str]:
-    # The key layout changed over time (see docs/gdas-support.md): gdas1.tHHz.pgrbf00.grib2
-    # (1 degree only, until early 2015), then gdas1. and later gdas. with pgrb2.RES.f000, and
+def _name_pattern(
+    hh: str, resolution: Resolution, forecast_hour: int
+) -> re.Pattern[str]:
+    # The key layout changed over time (see docs/gdas-support.md): gdas1.tHHz.pgrbfFF.grib2
+    # (1 degree only, until early 2015), then gdas1. and later gdas. with pgrb2.RES.fFFF, and
     # an atmos/ directory from early 2021.
-    forms = [rf"pgrb2\.{resolution}\.f000"]
+    forms = [rf"pgrb2\.{resolution}\.f{forecast_hour:03d}"]
     if resolution == "1p00":
-        forms.append(r"pgrbf00\.grib2")
+        forms.append(rf"pgrbf{forecast_hour:02d}\.grib2")
     return re.compile(rf"^gdas1?\.t{hh}z\.(?:{'|'.join(forms)})$")
+
+
+def sns_filter_policy(
+    mode: Mode = "auto", resolution: Resolution = "1p00"
+) -> dict[str, Any]:
+    """SNS filter policy that passes the events of the GDAS files ``mode`` can use.
+
+    Use it on a subscription to ``NODD_TOPIC_ARN`` with ``FilterPolicyScope`` ``MessageBody``.
+    It matches the ``.idx`` inventory of each file. NOAA writes the inventory after the GRIB
+    file, so ``fetch_gdas`` can range-request the file when the event arrives. It matches the
+    current key layout. Events exist only for new objects.
+    """
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"resolution must be one of {RESOLUTIONS}, got {resolution!r}")
+
+    keys = [
+        {"wildcard": f"gdas.*.pgrb2.{resolution}.f{hour:03d}.idx"}
+        for hour in forecast_hours(mode)
+    ]
+    return {
+        "Records": {
+            "eventName": [{"prefix": "ObjectCreated:"}],
+            "s3": {"object": {"key": keys}},
+        }
+    }
 
 
 def _list_keys(s3_client: S3Client, bucket: str, prefix: str) -> list[str]:
@@ -62,27 +98,32 @@ def cycle_prefix(cycle: dt.datetime) -> str:
 
 
 def locate_gdas(
-    cycles: Sequence[dt.datetime],
+    files: Sequence[GdasFile],
     s3_client: S3Client,
     resolution: Resolution = "1p00",
     bucket: str = NODD_BUCKET,
 ) -> list[str | None]:
-    """The 0-hour file key for each cycle, in order, with None for a cycle that isn't there."""
+    """The key of each file, in order, with None for a file that isn't there."""
     if resolution not in RESOLUTIONS:
         raise ValueError(f"resolution must be one of {RESOLUTIONS}, got {resolution!r}")
 
+    listings: dict[str, list[str]] = {}
     found: list[str | None] = []
-    for cycle in cycles:
-        prefix = cycle_prefix(cycle)
-        hh = f"{to_utc(cycle).hour:02d}"
-        pattern = _name_pattern(hh, resolution)
-        # A cycle directory since 2021 holds thousands of keys, so list only where 0-hour files
-        # can be: files at its top level (older layouts) and atmos/ GRIB2 files (current layout).
-        top_level = _list_keys(s3_client, bucket, f"{prefix}gdas")
-        atmos = _list_keys(s3_client, bucket, f"{prefix}atmos/gdas.t{hh}z.pgrb2")
+    for file in files:
+        prefix = cycle_prefix(file.cycle)
+        hh = f"{to_utc(file.cycle).hour:02d}"
+        if prefix not in listings:
+            # A cycle directory since 2021 holds thousands of keys, so list only where the
+            # files can be: files at its top level (older layouts) and atmos/ GRIB2 files
+            # (current layout).
+            listings[prefix] = [
+                *_list_keys(s3_client, bucket, f"{prefix}gdas"),
+                *_list_keys(s3_client, bucket, f"{prefix}atmos/gdas.t{hh}z.pgrb2"),
+            ]
+        pattern = _name_pattern(hh, resolution, file.forecast_hour)
         matches = sorted(
             key
-            for key in [*top_level, *atmos]
+            for key in listings[prefix]
             if pattern.match(key.removeprefix(prefix).removeprefix("atmos/"))
         )
         found.append(matches[-1] if matches else None)
@@ -90,13 +131,13 @@ def locate_gdas(
 
 
 def find_gdas(
-    cycles: Sequence[dt.datetime],
+    files: Sequence[GdasFile],
     s3_client: S3Client,
     resolution: Resolution = "1p00",
     bucket: str = NODD_BUCKET,
 ) -> list[str] | None:
-    """The 0-hour file key for each cycle, in order, or None while any of them is missing."""
-    keys = locate_gdas(cycles, s3_client, resolution, bucket)
+    """The key of each file, in order, or None while any of them is missing."""
+    keys = locate_gdas(files, s3_client, resolution, bucket)
     if any(key is None for key in keys):
         return None
     return [key for key in keys if key is not None]
@@ -154,35 +195,39 @@ def _iso_minutes(t: dt.datetime) -> str:
 
 
 class GdasUnavailable(Exception):
-    """GDAS cycles an acquisition needs are not in the bucket.
+    """GDAS files an acquisition needs are not in the bucket.
 
-    The message has one ``GDAS_MISSING`` line per missing cycle, in ``key=value`` form for log
-    filters and alerts.
+    The message has one ``GDAS_MISSING`` line per missing file of each candidate pair, in
+    ``key=value`` form for log filters and alerts. ``mode`` is the requested mode and ``pair``
+    the candidate pair the file belongs to.
     """
 
     status = "unavailable"
-    cycles: tuple[dt.datetime, dt.datetime]
-    missing: list[dt.datetime]
+    mode: Mode
+    missing: dict[PairMode, list[GdasFile]]
 
     @classmethod
     def from_missing(
         cls,
         acquisition_time: dt.datetime,
-        cycles: tuple[dt.datetime, dt.datetime],
-        missing: list[dt.datetime],
+        mode: Mode,
+        missing: dict[PairMode, list[GdasFile]],
         bucket: str,
         resolution: Resolution,
     ) -> Self:
         acquisition = to_utc(acquisition_time).strftime("%Y-%m-%dT%H:%M:%SZ")
         message = "\n".join(
-            f"GDAS_MISSING status={cls.status} cycle={_iso_minutes(c)} "
+            f"GDAS_MISSING status={cls.status} mode={mode} pair={pair} "
+            f"cycle={_iso_minutes(f.cycle)} forecast_hour={f.forecast_hour} "
+            f"valid={_iso_minutes(f.valid_time)} "
             f"resolution={resolution} acquisition={acquisition} "
-            f"searched=s3://{bucket}/{cycle_prefix(c)}"
-            for c in missing
+            f"searched=s3://{bucket}/{cycle_prefix(f.cycle)}"
+            for pair, files in missing.items()
+            for f in files
         )
         error = cls(message)
-        error.cycles = cycles
-        error.missing = list(missing)
+        error.mode = mode
+        error.missing = {pair: list(files) for pair, files in missing.items()}
         return error
 
 
@@ -193,7 +238,7 @@ class GdasNotYetPublished(GdasUnavailable):
 
 
 class GdasMissing(GdasUnavailable):
-    """Still missing ``RETRY_CUTOFF`` after the later cycle, so likely a gap in the archive."""
+    """Still missing ``RETRY_CUTOFF`` after the later valid time, so likely a gap in the archive."""
 
     status = "missing-past-cutoff"
 
@@ -203,27 +248,35 @@ def fetch_gdas_pair(
     s3_client: S3Client,
     work_dir: Path,
     *,
+    mode: Mode = "auto",
     resolution: Resolution = "1p00",
     bucket: str = NODD_BUCKET,
     now: Callable[[], dt.datetime] | None = None,
-) -> list[Path]:
-    """Download the two GDAS cycles that bracket ``acquisition_time`` into ``work_dir``.
+) -> tuple[PairMode, list[Path]]:
+    """Download the first complete candidate pair for ``acquisition_time`` into ``work_dir``.
 
-    Raises ``GdasNotYetPublished`` while a cycle is not in the bucket yet, and ``GdasMissing`` once
-    it is still missing ``RETRY_CUTOFF`` after the later cycle.
+    Returns the mode of the pair used and the two paths. Raises ``GdasNotYetPublished`` while no
+    candidate pair is complete, and ``GdasMissing`` once that is still so ``RETRY_CUTOFF`` after
+    the later valid time.
     """
-    cycles = gdas_cycles(acquisition_time)
-    located = locate_gdas(cycles, s3_client, resolution, bucket)
-    missing = [c for c, key in zip(cycles, located) if key is None]
-    if missing:
-        clock = now or (lambda: dt.datetime.now(dt.UTC))
-        error = (
-            GdasNotYetPublished if clock() < cycles[1] + RETRY_CUTOFF else GdasMissing
-        )
-        raise error.from_missing(acquisition_time, cycles, missing, bucket, resolution)
+    candidates = gdas_files(acquisition_time, mode)
+    files = sorted({f for pair in candidates.values() for f in pair})
+    keys = dict(zip(files, locate_gdas(files, s3_client, resolution, bucket)))
 
-    return [
-        fetch_gdas(key, work_dir / key.replace("/", "_"), s3_client, bucket)
-        for key in located
-        if key is not None
-    ]
+    for pair_mode, pair in candidates.items():
+        located = [keys[f] for f in pair]
+        if all(key is not None for key in located):
+            paths = [
+                fetch_gdas(key, work_dir / key.replace("/", "_"), s3_client, bucket)
+                for key in located
+                if key is not None
+            ]
+            return pair_mode, paths
+
+    missing = {
+        m: [f for f in pair if keys[f] is None] for m, pair in candidates.items()
+    }
+    clock = now or (lambda: dt.datetime.now(dt.UTC))
+    later = gdas_cycles(acquisition_time)[1]
+    error = GdasNotYetPublished if clock() < later + RETRY_CUTOFF else GdasMissing
+    raise error.from_missing(acquisition_time, mode, missing, bucket, resolution)

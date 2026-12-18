@@ -5,7 +5,7 @@ from lasrc_ancillary.acquisition import (
     estimate_acquisition_time,
     estimate_acquisition_windows,
 )
-from lasrc_ancillary.providers.gdas.cycles import gdas_cycles_for_windows
+from lasrc_ancillary.providers.gdas.cycles import GdasFile, gdas_files_for_windows
 
 
 def iso(s: str) -> dt.datetime:
@@ -43,8 +43,9 @@ def test_near_midnight_both_ends_of_the_day_are_covered(platform, lat, lon):
     # a true time a few minutes either side of 00:00 must be covered on this UTC date
     assert covers(windows, iso("2026-03-14T00:03:00Z"))
     assert covers(windows, iso("2026-03-14T23:57:00Z"))
-    cycles = gdas_cycles_for_windows(windows)
-    assert iso("2026-03-14T06:00Z") in cycles and iso("2026-03-15T00:00Z") in cycles
+    files = gdas_files_for_windows(windows, "historical")["historical"]
+    assert GdasFile(iso("2026-03-14T06:00Z"), 0) in files
+    assert GdasFile(iso("2026-03-15T00:00Z"), 0) in files
 
 
 def test_date_line_wellington():
@@ -74,7 +75,8 @@ def test_sentinel_tile_after_midnight_follows_datatake():
     )
     assert covers(windows, iso("2026-03-14T00:05:00Z"))
     assert all(s >= datatake for s, _ in windows)
-    assert iso("2026-03-14T06:00Z") in gdas_cycles_for_windows(windows)
+    files = gdas_files_for_windows(windows, "historical")["historical"]
+    assert GdasFile(iso("2026-03-14T06:00Z"), 0) in files
 
 
 @pytest.mark.parametrize(
@@ -85,11 +87,17 @@ def test_sentinel_tile_after_midnight_follows_datatake():
         ("2026-03-14T01:00Z", "2026-03-14T20:00Z", [0, 6, 12, 18, 24]),
     ],
 )
-def test_gdas_cycles_for_windows(start, end, hours):
+def test_gdas_files_for_windows(start, end, hours):
     day = iso("2026-03-14T00:00Z")
-    assert gdas_cycles_for_windows([(iso(start), iso(end))]) == [
-        day + dt.timedelta(hours=h) for h in hours
-    ]
+    cycles = [day + dt.timedelta(hours=h) for h in hours]
+    windows = [(iso(start), iso(end))]
+    assert gdas_files_for_windows(windows, "historical") == {
+        "historical": [GdasFile(c, 0) for c in cycles]
+    }
+    assert gdas_files_for_windows(windows, "forward") == {
+        "forward": [GdasFile(c, h) for c in cycles[:-1] for h in (0, 6)]
+    }
+    assert list(gdas_files_for_windows(windows, "auto")) == ["historical", "forward"]
 
 
 def test_unknown_platform():

@@ -2,7 +2,7 @@ import datetime as dt
 
 import h5py
 from click.testing import CliRunner
-from conftest import F00, F06, K00, K06
+from conftest import F00, F00F06, F06, K00, K00F06, K06
 from lasrc_ancillary.cli import main
 from lasrc_ancillary.interchange import WV_DATASET
 
@@ -75,7 +75,47 @@ def test_missing_cycles_are_reported_one_per_line(nodd, tmp_path):
     ]
     assert lines == [
         (
-            "GDAS_MISSING status=not-yet-published cycle=2026-11-15T06:00Z resolution=1p00 "
+            "GDAS_MISSING status=not-yet-published mode=auto pair=historical "
+            "cycle=2026-11-15T06:00Z forecast_hour=0 valid=2026-11-15T06:00Z resolution=1p00 "
             "acquisition=2026-11-15T03:00:00Z searched=s3://noaa-gfs-bdp-pds/gdas.20261115/06/"
-        )
+        ),
+        (
+            "GDAS_MISSING status=not-yet-published mode=auto pair=forward "
+            "cycle=2026-11-15T00:00Z forecast_hour=6 valid=2026-11-15T06:00Z resolution=1p00 "
+            "acquisition=2026-11-15T03:00:00Z searched=s3://noaa-gfs-bdp-pds/gdas.20261115/00/"
+        ),
     ]
+
+
+def gdas_mode(out):
+    with h5py.File(out, "r") as f:
+        return f.attrs["gdas_mode"]
+
+
+def test_local_forward_files_reversed(tmp_path):
+    out = tmp_path / "g.h5"
+    result = run(["--acquisition-time", "2026-11-15T03:00:00Z", F00F06, F00, out])
+    assert result.exit_code == 0, result.output
+    assert gdas_mode(out) == "forward"
+
+
+def test_local_files_mode_mismatch(tmp_path):
+    out = tmp_path / "g.h5"
+    args = ["--mode", "historical", "--acquisition-time", "2026-11-15T03:00:00Z"]
+    result = run([*args, F00, F00F06, out])
+    assert result.exit_code == 1
+    assert "forward pair" in result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    assert not out.exists()
+
+
+def test_mode_from_environment(nodd, tmp_path):
+    out = tmp_path / "g.h5"
+    nodd(K00, K06, K00F06)
+    result = CliRunner().invoke(
+        main,
+        ["gdas", "--acquisition-time", "2026-11-15T03:00:00Z", str(out)],
+        env={"LASRC_ANCILLARY_GDAS_MODE": "forward"},
+    )
+    assert result.exit_code == 0, result.output
+    assert gdas_mode(out) == "forward"

@@ -3,7 +3,7 @@ import datetime as dt
 import h5py
 import numpy as np
 import pytest
-from conftest import F00, F06
+from conftest import F00, F00F06, F06
 from lasrc.aux import load_auxiliary_data
 from lasrc_ancillary.cmg import CMG_LAT, CMG_LON
 from lasrc_ancillary.providers.gdas.convert import (
@@ -22,10 +22,18 @@ def grid(step):
     return 90.0 - step * np.arange(nrows), -180.0 + step * np.arange(ncols)
 
 
-def field(t, step, fn):
+def field(t, step, fn, forecast_hour=0):
     lat, lon = grid(step)
     values = fn(lat[:, None], lon[None, :]) * np.ones((lat.size, lon.size))
-    return GdasField(t, lat, lon, values, values * 10.0, source=f"{t:%H}Z")
+    return GdasField(
+        t,
+        lat,
+        lon,
+        values,
+        values * 10.0,
+        source=f"{t:%H}Z",
+        forecast_hour=forecast_hour,
+    )
 
 
 @pytest.mark.parametrize("step", [1.0, 0.25])
@@ -109,7 +117,7 @@ def test_reverse_order_accepted():
 )
 def test_rejects_files_that_do_not_bracket(later, t):
     fields = [field(T0, 1.0, lambda la, lo: 1.0), field(later, 1.0, lambda la, lo: 1.0)]
-    with pytest.raises(ValueError, match="needs the cycles"):
+    with pytest.raises(ValueError, match="needs the valid times"):
         interpolate_to_cmg(fields, t)
 
 
@@ -133,7 +141,7 @@ def test_not_bracketing_message_names_files_and_cycles():
         "GDAS files do not bracket the acquisition time 2026-03-14T20:00:00Z:",
         "  12Z: valid 2026-03-14T12:00Z",
         "  18Z: valid 2026-03-14T18:00Z",
-        "It needs the cycles 2026-03-14T18:00Z and 2026-03-15T00:00Z.",
+        "It needs the valid times 2026-03-14T18:00Z and 2026-03-15T00:00Z.",
     ]
 
 
@@ -150,3 +158,47 @@ def test_gdas_files_load_in_lasrc(tmp_path):
     # PWAT up to 100 kg m-2 is DN 1000, and 100 to 637.5 DU of ozone is DN 40 to 255
     assert aux["wv"].min() >= 1 and aux["wv"].max() <= 1000
     assert aux["oz"].min() >= 40 and aux["oz"].max() <= 255
+
+
+def test_rejects_mixed_pair():
+    # valid times bracket the acquisition, but f006 of the cycle before is not a mode
+    fields = [
+        field(T0, 1.0, lambda la, lo: 1.0, forecast_hour=6),
+        field(T1, 1.0, lambda la, lo: 1.0),
+    ]
+    with pytest.raises(ValueError, match="forward pair"):
+        interpolate_to_cmg(fields, T0 + dt.timedelta(hours=1))
+
+
+def test_forward_pair_records_mode(tmp_path):
+    out = gdas_to_interchange([F00, F00F06], T0_FIXTURE, tmp_path / "g.h5")
+    with h5py.File(out, "r") as f:
+        assert f.attrs["gdas_mode"] == "forward"
+        assert list(f.attrs["forecast_hours"]) == [0, 6]
+        assert list(f.attrs["reference_times"]) == ["2026-11-15T00:00:00Z"] * 2
+        assert list(f.attrs["valid_times"]) == [
+            "2026-11-15T00:00:00Z",
+            "2026-11-15T06:00:00Z",
+        ]
+
+
+def test_historical_pair_records_mode(tmp_path):
+    out = gdas_to_interchange([F00, F06], T0_FIXTURE, tmp_path / "g.h5")
+    with h5py.File(out, "r") as f:
+        assert f.attrs["gdas_mode"] == "historical"
+        assert list(f.attrs["forecast_hours"]) == [0, 0]
+        assert list(f.attrs["reference_times"]) == [
+            "2026-11-15T00:00:00Z",
+            "2026-11-15T06:00:00Z",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("paths", "mode", "found"),
+    [((F00, F00F06), "historical", "forward"), ((F00, F06), "forward", "historical")],
+)
+def test_explicit_mode_must_match_files(tmp_path, paths, mode, found):
+    out = tmp_path / "g.h5"
+    with pytest.raises(ValueError, match=f"{found} pair, not a {mode} pair"):
+        gdas_to_interchange(list(paths), T0_FIXTURE, out, mode=mode)
+    assert not out.exists()
