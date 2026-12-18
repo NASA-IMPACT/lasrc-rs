@@ -16,18 +16,18 @@ lasrc-ancillary = { workspace = true }
 
 [dependency-groups]
 notebook = [
-    "jupyterlab>=4.6.6",
-    "pandas>=2.3.3",
+    "jupyterlab>=4.6.7",
+    "pandas>=3.1.2",
 ]
 dev = [
-    "boto3-stubs[s3]>=1.44.3",
+    "boto3-stubs[s3]>=1.44.16",
     "lasrc-ancillary[gdas]",
-    "moto[s3]>=5.2.5",
+    "moto[s3]>=5.2.6",
     "mypy>=2.4.0",
     "pytest>=9.1.1",
     "ruff>=0.17.6",
-    "rumdl>=0.3.6",
-    "types-rasterio>=1.5.0 ; python_full_version >= '3.12'",
+    "rumdl>=0.4.0",
+    "types-rasterio>=1.5.2.20261122 ; python_full_version >= '3.12'",
 ]
 
 [[tool.mypy.overrides]]
