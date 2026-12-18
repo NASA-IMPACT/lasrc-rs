@@ -16,6 +16,21 @@ Rust port of the Land Surface Reflectance Code (LaSRC) algorithm created by
   accepted
 - [Performance roadmap](docs/performance.md) - past optimizations and a ranked list of future ones
 
+## Conda package
+
+The `linux-64` conda package needs an x86-64-v3 CPU (AVX2 and FMA). Conda and mamba check the CPU
+when they solve the environment. They refuse to install the package on an older CPU.
+
+Pixi solves the lock file with the virtual packages that the workspace declares. A Pixi workspace
+must declare the CPU level for `linux-64`. Otherwise the solve fails.
+
+```toml
+[workspace]
+platforms = [{ platform = "linux-64", archspec = "x86_64_v3" }]
+```
+
+See [Declaring virtual packages per platform][pixi-virtual-packages] in the Pixi docs.
+
 ## Developer getting started
 
 This repo contains a Rust port of LaSRC with Python bindings:
@@ -98,4 +113,5 @@ Valencia, Spain. <https://doi.org/10.1109/IGARSS.2018.8517622> (NASA NTRS Docume
 <https://ntrs.nasa.gov/citations/20190001670>)
 
 [espa-sr]: https://github.com/NASA-IMPACT/espa-surface-reflectance/
+[pixi-virtual-packages]: https://pixi.prefix.dev/v0.83.0/workspace/multi_platform_configuration/#declaring-virtual-packages-per-platform
 [vermote2018]: #references
