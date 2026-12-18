@@ -34,6 +34,18 @@ with an additional version indicator for modifications of this fork.
 
 -
 
+## [0.1.3]
+
+Release Date: December 18, 2026
+
+**Algorithm version:** 3.5.1.0 (unchanged)
+
+### Changed
+
+- Release builds use fat LTO and one codegen unit
+- The `linux-64` Conda package targets x86-64-v3 (AVX2 and FMA). Conda refuses to install it on
+  older CPUs. Pixi workspaces must declare `archspec = "x86_64_v3"` for `linux-64` (see `README.md`)
+
 ## [0.1.2]
 
 Release Date: December 1, 2026
@@ -91,6 +103,7 @@ with releases from the upstream.
   [#17](https://github.com/NASA-IMPACT/espa-surface-reflectance/pull/17)
 
 [Unreleased]: https://github.com/NASA-IMPACT/lasrc-rs/commits/main
+[0.1.3]: https://github.com/NASA-IMPACT/lasrc-rs/releases/tag/v0.1.3
 [0.1.2]: https://github.com/NASA-IMPACT/lasrc-rs/releases/tag/v0.1.2
 [0.1.1]: https://github.com/NASA-IMPACT/lasrc-rs/releases/tag/v0.1.1
 [v3.5.1.0]: https://github.com/NASA-IMPACT/espa-surface-reflectance/tree/v3.5.1.0
