@@ -576,6 +576,22 @@ pub fn fix_invalid_aerosols(
 /// Bilinear interpolation of aerosol from window UL corners for Sentinel-2.
 ///
 /// Ported from `aerosol_interp_sentinel()` in C `aero_interp.c:527-637`.
+///
+/// Like C, each non-fill pixel in scan order acts as the UL corner `q` of an
+/// `aero_window` x `aero_window` window. It reads only its own pixel and the
+/// UL corners one window to the right, below, and diagonally. Every write
+/// that a later window overwrites before any read is skipped, so the result
+/// is the same as C's full serial scan. For target `q + (a, b)`:
+///
+/// - `(0, 0)`, `(0, 1)` and `(1, 0)` are always written. They are final or
+///   read later.
+/// - Other targets with `b >= 1` are overwritten by the UL at `(l, s + 1)`,
+///   the next one in scan order, if it is not fill.
+/// - Targets with `b == 0` and `a >= 2` are overwritten by the first non-fill
+///   UL in row `l + 1`, columns `s - aero_window + 1 ..= s`. Nothing reads
+///   them before that.
+///
+/// Away from fill this writes 3 pixels per window instead of 36.
 pub fn aerosol_interp_sentinel(
     aero_window: usize,
     qaband: &[u16],
@@ -584,129 +600,215 @@ pub fn aerosol_interp_sentinel(
     nlines: usize,
     nsamps: usize,
 ) {
+    let is_fill = |pix: usize| crate::constants::is_fill_pixel(qaband[pix]);
     let sq_aero_win = (aero_window * aero_window) as f32;
+    let interp = SentinelInterp {
+        aero_window,
+        nlines,
+        nsamps,
+        sq_aero_win,
+    };
 
     for line in 0..nlines {
-        let awline = line + aero_window;
-
         for samp in 0..nsamps {
-            let curr_pix = line * nsamps + samp;
-
-            // Skip fill
-            if crate::constants::is_fill_pixel(qaband[curr_pix]) {
+            if is_fill(line * nsamps + samp) {
                 continue;
             }
 
-            let awsamp = samp + aero_window;
+            // Own pixel first: later targets read its new value
+            interp.write(taero, qaband, line, samp, line, samp);
 
-            // Pixel indices for the 4 UL corners
-            let next_samp_pix = line * nsamps + awsamp;
-            let next_line_pix = awline * nsamps + samp;
-            let next_line_samp_pix = awline * nsamps + awsamp;
+            let right_ul_valid = samp + 1 < nsamps && !is_fill(line * nsamps + samp + 1);
+            let below_ul_valid = line + 1 < nlines && {
+                let row = (line + 1) * nsamps;
+                (samp.saturating_sub(aero_window - 1)..=samp).any(|s| !is_fill(row + s))
+            };
 
-            // Loop through NxN window with current pixel as UL
-            for iline in line..awline {
-                if iline >= nlines {
-                    continue;
-                }
-                let awline_iline = (awline - iline) as f32;
-                let iline_line = (iline - line) as f32;
+            // Column b == 0
+            let a_end = if below_ul_valid { 2 } else { aero_window };
+            for iline in line + 1..(line + a_end).min(nlines) {
+                interp.write(taero, qaband, line, samp, iline, samp);
+            }
 
-                for isamp in samp..awsamp {
-                    if isamp >= nsamps {
-                        continue;
+            // Columns b >= 1
+            if right_ul_valid {
+                interp.write(taero, qaband, line, samp, line, samp + 1);
+            } else {
+                for iline in line..(line + aero_window).min(nlines) {
+                    for isamp in samp + 1..(samp + aero_window).min(nsamps) {
+                        interp.write(taero, qaband, line, samp, iline, isamp);
                     }
-
-                    let curr_win_pix = iline * nsamps + isamp;
-                    if crate::constants::is_fill_pixel(qaband[curr_win_pix]) {
-                        continue;
-                    }
-
-                    let awsamp_isamp = (awsamp - isamp) as f32;
-                    let isamp_samp = (isamp - samp) as f32;
-
-                    // Start with contribution from current UL corner
-                    let mut val = taero[curr_pix] * awline_iline * awsamp_isamp;
-
-                    // Add contributions from surrounding UL corners based on edge cases
-                    if awline < nlines && awsamp < nsamps {
-                        val += isamp_samp * awline_iline * taero[next_samp_pix]
-                            + awsamp_isamp * iline_line * taero[next_line_pix]
-                            + isamp_samp * iline_line * taero[next_line_samp_pix];
-                    } else if awline >= nlines && awsamp < nsamps {
-                        val += isamp_samp * awline_iline * taero[next_samp_pix]
-                            + awsamp_isamp * iline_line * taero[curr_pix]
-                            + isamp_samp * iline_line * taero[next_samp_pix];
-                    } else if awline < nlines && awsamp >= nsamps {
-                        val += isamp_samp * awline_iline * taero[curr_pix]
-                            + awsamp_isamp * iline_line * taero[next_line_pix]
-                            + isamp_samp * iline_line * taero[next_line_pix];
-                    } else {
-                        // Both awline >= nlines and awsamp >= nsamps
-                        val += isamp_samp * awline_iline * taero[curr_pix]
-                            + awsamp_isamp * iline_line * taero[curr_pix]
-                            + isamp_samp * iline_line * taero[curr_pix];
-                    }
-
-                    taero[curr_win_pix] = val / sq_aero_win;
                 }
             }
         }
     }
 }
 
+/// Scene constants for `aerosol_interp_sentinel`.
+struct SentinelInterp {
+    aero_window: usize,
+    nlines: usize,
+    nsamps: usize,
+    sq_aero_win: f32,
+}
+
+impl SentinelInterp {
+    /// Write the value that the window with UL `(line, samp)` gives target
+    /// `(iline, isamp)`, unless the target is out of range or fill.
+    #[inline(always)]
+    fn write(
+        &self,
+        taero: &mut [f32],
+        qaband: &[u16],
+        line: usize,
+        samp: usize,
+        iline: usize,
+        isamp: usize,
+    ) {
+        let (nlines, nsamps) = (self.nlines, self.nsamps);
+        if iline >= nlines || isamp >= nsamps {
+            return;
+        }
+        let curr_win_pix = iline * nsamps + isamp;
+        if crate::constants::is_fill_pixel(qaband[curr_win_pix]) {
+            return;
+        }
+
+        let awline = line + self.aero_window;
+        let awsamp = samp + self.aero_window;
+        let curr_pix = line * nsamps + samp;
+        let next_samp_pix = line * nsamps + awsamp;
+        let next_line_pix = awline * nsamps + samp;
+        let next_line_samp_pix = awline * nsamps + awsamp;
+
+        let awline_iline = (awline - iline) as f32;
+        let iline_line = (iline - line) as f32;
+        let awsamp_isamp = (awsamp - isamp) as f32;
+        let isamp_samp = (isamp - samp) as f32;
+
+        // Start with contribution from current UL corner
+        let mut val = taero[curr_pix] * awline_iline * awsamp_isamp;
+
+        // Add contributions from surrounding UL corners based on edge cases
+        if awline < nlines && awsamp < nsamps {
+            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                + awsamp_isamp * iline_line * taero[next_line_pix]
+                + isamp_samp * iline_line * taero[next_line_samp_pix];
+        } else if awline >= nlines && awsamp < nsamps {
+            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                + awsamp_isamp * iline_line * taero[curr_pix]
+                + isamp_samp * iline_line * taero[next_samp_pix];
+        } else if awline < nlines && awsamp >= nsamps {
+            val += isamp_samp * awline_iline * taero[curr_pix]
+                + awsamp_isamp * iline_line * taero[next_line_pix]
+                + isamp_samp * iline_line * taero[next_line_pix];
+        } else {
+            // Both awline >= nlines and awsamp >= nsamps
+            val += isamp_samp * awline_iline * taero[curr_pix]
+                + awsamp_isamp * iline_line * taero[curr_pix]
+                + isamp_samp * iline_line * taero[curr_pix];
+        }
+
+        taero[curr_win_pix] = val / self.sq_aero_win;
+    }
+}
+
 /// Expand failed aerosol pixels to surrounding area for Sentinel-2.
 ///
 /// Ported from `ipflag_expand_failed_sentinel()` in C `aero_interp.c:658-722`.
+///
+/// C marks FAILED_TMP on every non-fill, non-water pixel within
+/// `HALF_EXPAND_WIN` of a FAILED pixel, then turns every FAILED_TMP bit into
+/// FAILED. The marking pass only reads bits it never writes, so the result
+/// does not depend on scan order. Here it is computed as a separable
+/// dilation of the FAILED mask, with rows in parallel. The output is the
+/// same as C's serial scan, including for FAILED_TMP bits set on input.
 pub fn ipflag_expand_failed_sentinel(ipflag: &mut [u8], nlines: usize, nsamps: usize) {
-    let half_win = HALF_EXPAND_WIN as isize;
-
-    // Pass 1: Mark surrounding pixels with FAILED_TMP
-    for line in 0..nlines {
-        for samp in 0..nsamps {
-            let curr_pix = line * nsamps + samp;
-
-            // Only expand from FAILED pixels
-            if ipflag[curr_pix] & (1u8 << IPFLAG_FAILED) == 0 {
-                continue;
-            }
-
-            for iline in -half_win..=half_win {
-                let win_line = line as isize + iline;
-                if win_line < 0 || win_line >= nlines as isize {
-                    continue;
-                }
-                for isamp in -half_win..=half_win {
-                    let win_samp = samp as isize + isamp;
-                    if win_samp < 0 || win_samp >= nsamps as isize {
-                        continue;
-                    }
-
-                    let curr_win_pix = win_line as usize * nsamps + win_samp as usize;
-                    // Skip fill, water, and already-temp-failed pixels
-                    if ipflag[curr_win_pix] & (1u8 << IPFLAG_FILL) != 0 {
-                        continue;
-                    }
-                    if ipflag[curr_win_pix] & (1u8 << IPFLAG_WATER) != 0 {
-                        continue;
-                    }
-                    if ipflag[curr_win_pix] & (1u8 << IPFLAG_FAILED_TMP) != 0 {
-                        continue;
-                    }
-                    ipflag[curr_win_pix] |= 1u8 << IPFLAG_FAILED_TMP;
-                }
-            }
-        }
+    let failed = 1u8 << IPFLAG_FAILED;
+    let tmp = 1u8 << IPFLAG_FAILED_TMP;
+    let skip = (1u8 << IPFLAG_FILL) | (1u8 << IPFLAG_WATER);
+    let half_win = HALF_EXPAND_WIN;
+    if nlines == 0 || nsamps == 0 {
+        return;
     }
 
-    // Pass 2: Convert FAILED_TMP to FAILED and clear TMP bit
-    let npixels = nlines * nsamps;
-    for pix in 0..npixels {
-        if ipflag[pix] & (1u8 << IPFLAG_FAILED_TMP) != 0 {
-            ipflag[pix] |= 1u8 << IPFLAG_FAILED;
-            ipflag[pix] &= !(1u8 << IPFLAG_FAILED_TMP);
-        }
+    let is_failed: Vec<bool> = ipflag.par_iter().map(|&f| f & failed != 0).collect();
+    let near = dilate_mask(&is_failed, nlines, nsamps, half_win);
+    ipflag
+        .par_iter_mut()
+        .zip(near.par_iter())
+        .for_each(|(f, &near)| {
+            let marked = near && *f & skip == 0;
+            if marked || *f & tmp != 0 {
+                *f = (*f | failed) & !tmp;
+            }
+        });
+}
+
+/// Square dilation of a row-major mask: `out[p]` is true if `mask` is true
+/// anywhere within `half_win` lines and `half_win` samples of `p`. Done as a
+/// row pass then a column pass, with rows in parallel.
+fn dilate_mask(mask: &[bool], nlines: usize, nsamps: usize, half_win: usize) -> Vec<bool> {
+    let mut out = vec![false; nlines * nsamps];
+    if nlines == 0 || nsamps == 0 {
+        return out;
     }
+
+    // Row pass: near[s] is set if the row has a set pixel within half_win
+    // samples of s. Rows with no set pixel are recorded so the column pass
+    // can skip them.
+    let mut near = vec![0u8; nlines * nsamps];
+    let row_any: Vec<bool> = near
+        .par_chunks_mut(nsamps)
+        .zip(mask.par_chunks(nsamps))
+        .map(|(near_row, mask_row)| {
+            let mut last: Option<usize> = None;
+            let mut any = false;
+            // Forward: nearest set pixel at or left of s
+            for (s, &m) in mask_row.iter().enumerate() {
+                if m {
+                    last = Some(s);
+                    any = true;
+                }
+                if last.is_some_and(|l| s - l <= half_win) {
+                    near_row[s] = 1;
+                }
+            }
+            if any {
+                // Backward: nearest set pixel right of s
+                let mut next: Option<usize> = None;
+                for s in (0..nsamps).rev() {
+                    if mask_row[s] {
+                        next = Some(s);
+                    }
+                    if next.is_some_and(|n| n - s <= half_win) {
+                        near_row[s] = 1;
+                    }
+                }
+            }
+            any
+        })
+        .collect();
+
+    // Column pass, one output row per task
+    out.par_chunks_mut(nsamps).enumerate().for_each_init(
+        || vec![0u8; nsamps],
+        |acc, (line, out_row)| {
+            let lo = line.saturating_sub(half_win);
+            let hi = (line + half_win).min(nlines - 1);
+            acc.fill(0);
+            for l in (lo..=hi).filter(|&l| row_any[l]) {
+                let near_row = &near[l * nsamps..(l + 1) * nsamps];
+                for (a, &n) in acc.iter_mut().zip(near_row) {
+                    *a |= n;
+                }
+            }
+            for (o, &a) in out_row.iter_mut().zip(acc.iter()) {
+                *o = a != 0;
+            }
+        },
+    );
+    out
 }
 
 /// Average aerosol values for failed Sentinel-2 pixels.
@@ -722,68 +824,88 @@ pub fn aero_avg_failed_sentinel(
 ) {
     let npixels = nlines * nsamps;
     let half_win = HALF_FAILED_WIN as isize;
+    if npixels == 0 {
+        return;
+    }
+    let valid_mask = (1u8 << IPFLAG_FILL) | (1u8 << IPFLAG_FAILED);
+    let is_fill = |pix: usize| crate::constants::is_fill_pixel(qaband[pix]);
 
     let mut taeros = vec![0.0f32; npixels];
     let mut tepss = vec![0.0f32; npixels];
-    let mut smflag = vec![false; npixels];
 
-    // Pass 1: Average from non-fill, non-failed neighbors. Each pixel reads
-    // only the unmodified ipflag/taero/teps and writes only its own outputs,
-    // so rows are independent (C runs this loop under OpenMP).
-    let nbpixnf_per_row: Vec<usize> = taeros
-        .par_chunks_mut(nsamps)
-        .zip(tepss.par_chunks_mut(nsamps))
-        .zip(smflag.par_chunks_mut(nsamps))
+    // Pass 1, counts: the number of non-fill, non-failed pixels in each
+    // window. These are exact integers, so they come from running sums: a
+    // row pass, then a column pass over blocks of rows.
+    let window_counts = valid_window_counts(ipflag, valid_mask, nlines, nsamps, HALF_FAILED_WIN);
+    let mut smflag: Vec<bool> = window_counts
+        .par_iter()
         .enumerate()
-        .map(|(line, ((taeros_row, tepss_row), smflag_row))| {
-            let mut row_nbpixnf = 0usize;
-            for samp in 0..nsamps {
-                let curr_pix = line * nsamps + samp;
+        .map(|(pix, &n)| !is_fill(pix) && n as usize > MIN_VALID_WINDOW_PIX)
+        .collect();
+    drop(window_counts);
+    let pending: Vec<bool> = smflag
+        .par_iter()
+        .enumerate()
+        .map(|(pix, &sm)| !sm && !is_fill(pix))
+        .collect();
+    let mut nbpixnf: usize = pending.par_iter().filter(|&&p| p).count();
+    let one_filled = smflag.par_iter().any(|&f| f);
 
-                if crate::constants::is_fill_pixel(qaband[curr_pix]) {
-                    continue;
-                }
-
-                let mut taerosum: f32 = 0.0;
-                let mut tepssum: f32 = 0.0;
-                let mut nbaeroavg = 0usize;
-
-                for iline in -half_win..=half_win {
-                    let wl = line as isize + iline;
-                    if wl < 0 || wl >= nlines as isize {
+    // Pass 1, sums: averages are read only at FAILED pixels (copied back at
+    // the end) and at pixels within the window of a pixel that pass 2 fills.
+    // Only those are summed, in C's order and precision.
+    if one_filled {
+        let near_pending = if nbpixnf > 0 {
+            dilate_mask(&pending, nlines, nsamps, HALF_FAILED_WIN)
+        } else {
+            vec![false; npixels]
+        };
+        let failed_bit = 1u8 << IPFLAG_FAILED;
+        let fill_bit = 1u8 << IPFLAG_FILL;
+        taeros
+            .par_chunks_mut(nsamps)
+            .zip(tepss.par_chunks_mut(nsamps))
+            .enumerate()
+            .for_each(|(line, (taeros_row, tepss_row))| {
+                for samp in 0..nsamps {
+                    let curr_pix = line * nsamps + samp;
+                    let f = ipflag[curr_pix];
+                    let needed =
+                        near_pending[curr_pix] || (f & failed_bit != 0 && f & fill_bit == 0);
+                    if !smflag[curr_pix] || !needed {
                         continue;
                     }
-                    for isamp in -half_win..=half_win {
-                        let ws = samp as isize + isamp;
-                        if ws < 0 || ws >= nsamps as isize {
+
+                    let mut taerosum: f32 = 0.0;
+                    let mut tepssum: f32 = 0.0;
+                    let mut nbaeroavg = 0usize;
+
+                    for iline in -half_win..=half_win {
+                        let wl = line as isize + iline;
+                        if wl < 0 || wl >= nlines as isize {
                             continue;
                         }
+                        for isamp in -half_win..=half_win {
+                            let ws = samp as isize + isamp;
+                            if ws < 0 || ws >= nsamps as isize {
+                                continue;
+                            }
 
-                        let curr_win_pix = wl as usize * nsamps + ws as usize;
-                        // Include non-fill, non-failed pixels
-                        if ipflag[curr_win_pix] & (1u8 << IPFLAG_FILL) == 0
-                            && ipflag[curr_win_pix] & (1u8 << IPFLAG_FAILED) == 0
-                        {
-                            nbaeroavg += 1;
-                            taerosum += taero[curr_win_pix];
-                            tepssum += teps[curr_win_pix];
+                            let curr_win_pix = wl as usize * nsamps + ws as usize;
+                            // Include non-fill, non-failed pixels
+                            if ipflag[curr_win_pix] & valid_mask == 0 {
+                                nbaeroavg += 1;
+                                taerosum += taero[curr_win_pix];
+                                tepssum += teps[curr_win_pix];
+                            }
                         }
                     }
-                }
 
-                if nbaeroavg > MIN_VALID_WINDOW_PIX {
                     taeros_row[samp] = taerosum / nbaeroavg as f32;
                     tepss_row[samp] = tepssum / nbaeroavg as f32;
-                    smflag_row[samp] = true;
-                } else {
-                    row_nbpixnf += 1;
                 }
-            }
-            row_nbpixnf
-        })
-        .collect();
-    let mut nbpixnf: usize = nbpixnf_per_row.iter().sum();
-    let one_filled = smflag.par_iter().any(|&f| f);
+            });
+    }
 
     // If nothing filled, use defaults for everything
     if !one_filled {
@@ -865,6 +987,69 @@ pub fn aero_avg_failed_sentinel(
             ipflag[pix] |= 1u8 << IPFLAG_FIXED;
         }
     }
+}
+
+/// For each pixel, the number of pixels within `half_win` lines and samples
+/// (clipped to the scene) whose `ipflag & mask` is zero.
+fn valid_window_counts(
+    ipflag: &[u8],
+    mask: u8,
+    nlines: usize,
+    nsamps: usize,
+    half_win: usize,
+) -> Vec<u16> {
+    const BLOCK_LINES: usize = 64;
+
+    // Row pass: count over the clipped run of 2 * half_win + 1 samples
+    let mut row_counts = vec![0u16; nlines * nsamps];
+    row_counts
+        .par_chunks_mut(nsamps)
+        .zip(ipflag.par_chunks(nsamps))
+        .for_each(|(rc, fr)| {
+            let valid = |s: usize| u16::from(fr[s] & mask == 0);
+            let mut n: u16 = (0..=half_win.min(nsamps - 1)).map(valid).sum();
+            for s in 0..nsamps {
+                rc[s] = n;
+                if s + half_win + 1 < nsamps {
+                    n += valid(s + half_win + 1);
+                }
+                if s >= half_win {
+                    n -= valid(s - half_win);
+                }
+            }
+        });
+
+    // Column pass: running column sums of row counts, one block of lines
+    // per task
+    let mut counts = vec![0u16; nlines * nsamps];
+    counts
+        .par_chunks_mut(BLOCK_LINES * nsamps)
+        .enumerate()
+        .for_each(|(block, out)| {
+            let row = |l: usize| &row_counts[l * nsamps..(l + 1) * nsamps];
+            let first = block * BLOCK_LINES;
+            let mut col = vec![0u16; nsamps];
+            for l in first.saturating_sub(half_win)..=(first + half_win).min(nlines - 1) {
+                for (c, &r) in col.iter_mut().zip(row(l)) {
+                    *c += r;
+                }
+            }
+            for (i, out_row) in out.chunks_mut(nsamps).enumerate() {
+                let line = first + i;
+                out_row.copy_from_slice(&col);
+                if line + half_win + 1 < nlines {
+                    for (c, &r) in col.iter_mut().zip(row(line + half_win + 1)) {
+                        *c += r;
+                    }
+                }
+                if line >= half_win {
+                    for (c, &r) in col.iter_mut().zip(row(line - half_win)) {
+                        *c -= r;
+                    }
+                }
+            }
+        });
+    counts
 }
 
 #[cfg(test)]
@@ -1171,6 +1356,145 @@ mod tests {
         assert!(taero[bad_pix] > 0.0, "Should have filled value");
     }
 
+    /// C `aerosol_interp_sentinel` full serial scan, as reference for
+    /// `aerosol_interp_sentinel`.
+    #[allow(clippy::needless_range_loop)]
+    fn aerosol_interp_sentinel_serial(
+        aero_window: usize,
+        qaband: &[u16],
+        _ipflag: &mut [u8],
+        taero: &mut [f32],
+        nlines: usize,
+        nsamps: usize,
+    ) {
+        let sq_aero_win = (aero_window * aero_window) as f32;
+
+        for line in 0..nlines {
+            let awline = line + aero_window;
+
+            for samp in 0..nsamps {
+                let curr_pix = line * nsamps + samp;
+
+                // Skip fill
+                if crate::constants::is_fill_pixel(qaband[curr_pix]) {
+                    continue;
+                }
+
+                let awsamp = samp + aero_window;
+
+                // Pixel indices for the 4 UL corners
+                let next_samp_pix = line * nsamps + awsamp;
+                let next_line_pix = awline * nsamps + samp;
+                let next_line_samp_pix = awline * nsamps + awsamp;
+
+                // Loop through NxN window with current pixel as UL
+                for iline in line..awline {
+                    if iline >= nlines {
+                        continue;
+                    }
+                    let awline_iline = (awline - iline) as f32;
+                    let iline_line = (iline - line) as f32;
+
+                    for isamp in samp..awsamp {
+                        if isamp >= nsamps {
+                            continue;
+                        }
+
+                        let curr_win_pix = iline * nsamps + isamp;
+                        if crate::constants::is_fill_pixel(qaband[curr_win_pix]) {
+                            continue;
+                        }
+
+                        let awsamp_isamp = (awsamp - isamp) as f32;
+                        let isamp_samp = (isamp - samp) as f32;
+
+                        // Start with contribution from current UL corner
+                        let mut val = taero[curr_pix] * awline_iline * awsamp_isamp;
+
+                        // Add contributions from surrounding UL corners based on edge cases
+                        if awline < nlines && awsamp < nsamps {
+                            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                                + awsamp_isamp * iline_line * taero[next_line_pix]
+                                + isamp_samp * iline_line * taero[next_line_samp_pix];
+                        } else if awline >= nlines && awsamp < nsamps {
+                            val += isamp_samp * awline_iline * taero[next_samp_pix]
+                                + awsamp_isamp * iline_line * taero[curr_pix]
+                                + isamp_samp * iline_line * taero[next_samp_pix];
+                        } else if awline < nlines && awsamp >= nsamps {
+                            val += isamp_samp * awline_iline * taero[curr_pix]
+                                + awsamp_isamp * iline_line * taero[next_line_pix]
+                                + isamp_samp * iline_line * taero[next_line_pix];
+                        } else {
+                            // Both awline >= nlines and awsamp >= nsamps
+                            val += isamp_samp * awline_iline * taero[curr_pix]
+                                + awsamp_isamp * iline_line * taero[curr_pix]
+                                + isamp_samp * iline_line * taero[curr_pix];
+                        }
+
+                        taero[curr_win_pix] = val / sq_aero_win;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_aerosol_interp_sentinel_matches_serial_scan() {
+        let mut rng = XorShift(0xd1b54a32d192ed03);
+        let sizes = [
+            (1, 1),
+            (1, 20),
+            (20, 1),
+            (7, 7),
+            (13, 17),
+            (36, 36),
+            (41, 50),
+        ];
+        for &aero_window in &[6usize, 3, 2] {
+            for &(nlines, nsamps) in &sizes {
+                for &fill_frac in &[0.0f32, 0.05, 0.3, 0.8] {
+                    let npix = nlines * nsamps;
+                    let mut qa: Vec<u16> = (0..npix)
+                        .map(|_| if rng.next_f32() < fill_frac { 1 } else { 0 })
+                        .collect();
+                    // A fill block, so windows see fill at the edges and inside
+                    if nlines > 8 && nsamps > 8 {
+                        for l in 3..8 {
+                            qa[l * nsamps + 4..l * nsamps + 8].fill(1);
+                        }
+                    }
+                    let mut taero: Vec<f32> = (0..npix).map(|_| rng.next_f32()).collect();
+                    let mut ipflag = vec![0u8; npix];
+                    let mut want = taero.clone();
+                    aerosol_interp_sentinel_serial(
+                        aero_window,
+                        &qa,
+                        &mut ipflag,
+                        &mut want,
+                        nlines,
+                        nsamps,
+                    );
+                    aerosol_interp_sentinel(
+                        aero_window,
+                        &qa,
+                        &mut ipflag,
+                        &mut taero,
+                        nlines,
+                        nsamps,
+                    );
+                    let same = want
+                        .iter()
+                        .zip(&taero)
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(
+                        same,
+                        "taero differs for {nlines}x{nsamps}, window {aero_window}, fill {fill_frac}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_aerosol_interp_sentinel_basic() {
         let nlines = 12;
@@ -1195,6 +1519,83 @@ mod tests {
         assert!((taero[0] - 0.1).abs() < 0.01);
     }
 
+    /// C `ipflag_expand_failed_sentinel` serial scan, as reference for the
+    /// parallel `ipflag_expand_failed_sentinel`.
+    fn ipflag_expand_failed_serial(ipflag: &mut [u8], nlines: usize, nsamps: usize) {
+        let half_win = HALF_EXPAND_WIN as isize;
+        for line in 0..nlines {
+            for samp in 0..nsamps {
+                if ipflag[line * nsamps + samp] & (1u8 << IPFLAG_FAILED) == 0 {
+                    continue;
+                }
+                for iline in -half_win..=half_win {
+                    let wl = line as isize + iline;
+                    if wl < 0 || wl >= nlines as isize {
+                        continue;
+                    }
+                    for isamp in -half_win..=half_win {
+                        let ws = samp as isize + isamp;
+                        if ws < 0 || ws >= nsamps as isize {
+                            continue;
+                        }
+                        let p = wl as usize * nsamps + ws as usize;
+                        if ipflag[p] & (1u8 << IPFLAG_FILL) != 0
+                            || ipflag[p] & (1u8 << IPFLAG_WATER) != 0
+                            || ipflag[p] & (1u8 << IPFLAG_FAILED_TMP) != 0
+                        {
+                            continue;
+                        }
+                        ipflag[p] |= 1u8 << IPFLAG_FAILED_TMP;
+                    }
+                }
+            }
+        }
+        for f in ipflag.iter_mut() {
+            if *f & (1u8 << IPFLAG_FAILED_TMP) != 0 {
+                *f |= 1u8 << IPFLAG_FAILED;
+                *f &= !(1u8 << IPFLAG_FAILED_TMP);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ipflag_expand_failed_sentinel_matches_serial_scan() {
+        let mut rng = XorShift(0x2545f4914f6cdd1d);
+        for &(nlines, nsamps) in &[(1, 1), (1, 40), (40, 1), (10, 7), (61, 53), (80, 97)] {
+            for &failed_frac in &[0.0f32, 0.002, 0.02, 0.3] {
+                let npix = nlines * nsamps;
+                let mut ipflag: Vec<u8> = (0..npix)
+                    .map(|_| {
+                        let mut f = 0u8;
+                        if rng.next_f32() < 0.1 {
+                            f |= 1 << IPFLAG_FILL;
+                        }
+                        if rng.next_f32() < 0.2 {
+                            f |= 1 << IPFLAG_WATER;
+                        }
+                        if rng.next_f32() < 0.3 {
+                            f |= 1 << IPFLAG_CLEAR;
+                        }
+                        if rng.next_f32() < 0.05 {
+                            f |= 1 << IPFLAG_FAILED_TMP;
+                        }
+                        if rng.next_f32() < failed_frac {
+                            f |= 1 << IPFLAG_FAILED;
+                        }
+                        f
+                    })
+                    .collect();
+                let mut want = ipflag.clone();
+                ipflag_expand_failed_serial(&mut want, nlines, nsamps);
+                ipflag_expand_failed_sentinel(&mut ipflag, nlines, nsamps);
+                assert_eq!(
+                    want, ipflag,
+                    "ipflag differs for {nlines}x{nsamps}, failed {failed_frac}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_ipflag_expand_failed_sentinel() {
         let nlines = 30;
@@ -1215,6 +1616,236 @@ mod tests {
         // Pixel 13 away should NOT be marked
         let far_pix = 2 * nsamps + 15; // 13 lines away
         assert!(ipflag[far_pix] & (1u8 << IPFLAG_FAILED) == 0);
+    }
+
+    /// C `aero_avg_failed_sentinel` with pass 1 run at every pixel, as
+    /// reference for `aero_avg_failed_sentinel`.
+    fn aero_avg_failed_serial(
+        qaband: &[u16],
+        ipflag: &mut [u8],
+        taero: &mut [f32],
+        teps: &mut [f32],
+        nlines: usize,
+        nsamps: usize,
+    ) {
+        let npixels = nlines * nsamps;
+        let half_win = HALF_FAILED_WIN as isize;
+
+        let mut taeros = vec![0.0f32; npixels];
+        let mut tepss = vec![0.0f32; npixels];
+        let mut smflag = vec![false; npixels];
+
+        // Pass 1: Average from non-fill, non-failed neighbors. Each pixel reads
+        // only the unmodified ipflag/taero/teps and writes only its own outputs,
+        // so rows are independent (C runs this loop under OpenMP).
+        let nbpixnf_per_row: Vec<usize> = taeros
+            .par_chunks_mut(nsamps)
+            .zip(tepss.par_chunks_mut(nsamps))
+            .zip(smflag.par_chunks_mut(nsamps))
+            .enumerate()
+            .map(|(line, ((taeros_row, tepss_row), smflag_row))| {
+                let mut row_nbpixnf = 0usize;
+                for samp in 0..nsamps {
+                    let curr_pix = line * nsamps + samp;
+
+                    if crate::constants::is_fill_pixel(qaband[curr_pix]) {
+                        continue;
+                    }
+
+                    let mut taerosum: f32 = 0.0;
+                    let mut tepssum: f32 = 0.0;
+                    let mut nbaeroavg = 0usize;
+
+                    for iline in -half_win..=half_win {
+                        let wl = line as isize + iline;
+                        if wl < 0 || wl >= nlines as isize {
+                            continue;
+                        }
+                        for isamp in -half_win..=half_win {
+                            let ws = samp as isize + isamp;
+                            if ws < 0 || ws >= nsamps as isize {
+                                continue;
+                            }
+
+                            let curr_win_pix = wl as usize * nsamps + ws as usize;
+                            // Include non-fill, non-failed pixels
+                            if ipflag[curr_win_pix] & (1u8 << IPFLAG_FILL) == 0
+                                && ipflag[curr_win_pix] & (1u8 << IPFLAG_FAILED) == 0
+                            {
+                                nbaeroavg += 1;
+                                taerosum += taero[curr_win_pix];
+                                tepssum += teps[curr_win_pix];
+                            }
+                        }
+                    }
+
+                    if nbaeroavg > MIN_VALID_WINDOW_PIX {
+                        taeros_row[samp] = taerosum / nbaeroavg as f32;
+                        tepss_row[samp] = tepssum / nbaeroavg as f32;
+                        smflag_row[samp] = true;
+                    } else {
+                        row_nbpixnf += 1;
+                    }
+                }
+                row_nbpixnf
+            })
+            .collect();
+        let mut nbpixnf: usize = nbpixnf_per_row.iter().sum();
+        let one_filled = smflag.par_iter().any(|&f| f);
+
+        // If nothing filled, use defaults for everything
+        if !one_filled {
+            for pix in 0..npixels {
+                if ipflag[pix] & (1u8 << IPFLAG_FILL) == 0 {
+                    taero[pix] = DEFAULT_AERO as f32;
+                    teps[pix] = DEFAULT_EPS as f32;
+                }
+            }
+            return;
+        }
+
+        // Pass 2+: Fill remaining pixels using already-filled neighbors
+        while nbpixnf > 0 {
+            let prev_nbpixnf = nbpixnf;
+            nbpixnf = 0;
+
+            for line in 0..nlines {
+                for samp in 0..nsamps {
+                    let curr_pix = line * nsamps + samp;
+
+                    if crate::constants::is_fill_pixel(qaband[curr_pix]) || smflag[curr_pix] {
+                        continue;
+                    }
+
+                    let mut taerosum: f32 = 0.0;
+                    let mut tepssum: f32 = 0.0;
+                    let mut nbaeroavg = 0usize;
+
+                    for iline in -half_win..=half_win {
+                        let wl = line as isize + iline;
+                        if wl < 0 || wl >= nlines as isize {
+                            continue;
+                        }
+                        for isamp in -half_win..=half_win {
+                            let ws = samp as isize + isamp;
+                            if ws < 0 || ws >= nsamps as isize {
+                                continue;
+                            }
+
+                            let curr_win_pix = wl as usize * nsamps + ws as usize;
+                            if smflag[curr_win_pix] {
+                                nbaeroavg += 1;
+                                taerosum += taeros[curr_win_pix];
+                                tepssum += tepss[curr_win_pix];
+                            }
+                        }
+                    }
+
+                    if nbaeroavg > 0 {
+                        taeros[curr_pix] = taerosum / nbaeroavg as f32;
+                        tepss[curr_pix] = tepssum / nbaeroavg as f32;
+                        smflag[curr_pix] = true;
+                    } else {
+                        nbpixnf += 1;
+                    }
+                }
+            }
+
+            // If no progress, fill remaining with defaults
+            if nbpixnf >= prev_nbpixnf {
+                for pix in 0..npixels {
+                    if !smflag[pix] && ipflag[pix] & (1u8 << IPFLAG_FILL) == 0 {
+                        taeros[pix] = DEFAULT_AERO as f32;
+                        tepss[pix] = DEFAULT_EPS as f32;
+                        smflag[pix] = true;
+                    }
+                }
+                break;
+            }
+        }
+
+        // Copy averaged values back ONLY for FAILED pixels (not fill).
+        // C: only replaces pixels with IPFLAG_FAILED set, and marks them IPFLAG_FIXED.
+        for pix in 0..npixels {
+            if ipflag[pix] & (1u8 << IPFLAG_FAILED) != 0 && ipflag[pix] & (1u8 << IPFLAG_FILL) == 0
+            {
+                taero[pix] = taeros[pix];
+                teps[pix] = tepss[pix];
+                ipflag[pix] |= 1u8 << IPFLAG_FIXED;
+            }
+        }
+    }
+
+    #[test]
+    fn test_aero_avg_failed_sentinel_matches_full_pass1() {
+        let mut rng = XorShift(0x853c49e6748fea9b);
+        // Scenes larger than the 61 x 61 window, plus thin and small ones.
+        let sizes = [(1, 1), (5, 90), (90, 5), (70, 70), (97, 131)];
+        // (fill fraction, failed fraction, failed block)
+        let cases = [
+            (0.0f32, 0.0f32, false),
+            (0.1, 0.05, false),
+            (0.0, 0.0, true),
+            (0.2, 0.3, true),
+            (0.0, 0.995, false),
+            (0.3, 0.99, true),
+            (0.0, 1.0, false),
+            (1.0, 0.0, false),
+        ];
+        for &(nlines, nsamps) in &sizes {
+            for &(fill_frac, failed_frac, block) in &cases {
+                let npix = nlines * nsamps;
+                let qa: Vec<u16> = (0..npix)
+                    .map(|_| if rng.next_f32() < fill_frac { 1 } else { 0 })
+                    .collect();
+                let mut ipflag: Vec<u8> = (0..npix)
+                    .map(|pix| {
+                        let mut f = 0u8;
+                        if is_fill_pixel(qa[pix]) {
+                            f |= 1 << IPFLAG_FILL;
+                        }
+                        if rng.next_f32() < 0.2 {
+                            f |= 1 << IPFLAG_WATER;
+                        }
+                        if rng.next_f32() < failed_frac {
+                            f |= 1 << IPFLAG_FAILED;
+                        }
+                        f
+                    })
+                    .collect();
+                // A large FAILED region whose center has too few valid
+                // neighbors, so pass 2 runs
+                if block {
+                    for l in 0..nlines.min(60) {
+                        for s in 0..nsamps.min(60) {
+                            ipflag[l * nsamps + s] |= 1 << IPFLAG_FAILED;
+                        }
+                    }
+                }
+                let mut taero: Vec<f32> = (0..npix).map(|_| rng.next_f32()).collect();
+                let mut teps: Vec<f32> = (0..npix).map(|_| 1.0 + rng.next_f32()).collect();
+
+                let (mut want_taero, mut want_teps, mut want_ipflag) =
+                    (taero.clone(), teps.clone(), ipflag.clone());
+                aero_avg_failed_serial(
+                    &qa,
+                    &mut want_ipflag,
+                    &mut want_taero,
+                    &mut want_teps,
+                    nlines,
+                    nsamps,
+                );
+                aero_avg_failed_sentinel(&qa, &mut ipflag, &mut taero, &mut teps, nlines, nsamps);
+
+                let label = format!(
+                    "{nlines}x{nsamps}, fill {fill_frac}, failed {failed_frac}, block {block}"
+                );
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&want_taero), bits(&taero), "taero differs for {label}");
+                assert_eq!(bits(&want_teps), bits(&teps), "teps differs for {label}");
+                assert_eq!(want_ipflag, ipflag, "ipflag differs for {label}");
+            }
+        }
     }
 
     #[test]

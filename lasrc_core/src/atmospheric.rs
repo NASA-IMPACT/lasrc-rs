@@ -75,22 +75,46 @@ pub fn atmcorlamb2_new(
     lambda: &[f64],
     eps: f64,
 ) -> f64 {
-    // C uses float throughout atmcorlamb2_new; match that precision.
+    let factor = aot_wavelength_factor(iband, lambda, eps);
+    atmcorlamb2_new_with_factor(coeff, tgo, raot550nm, normext_ib_0_3, rotoa, factor)
+}
+
+/// Wavelength scaling factor `(lambda / 0.55)^-eps` that `atmcorlamb2_new`
+/// applies to the AOT, or `None` when it uses the AOT unscaled (`eps < 0`,
+/// or `iband` outside `lambda`). It depends only on band and `eps`, so callers
+/// can compute it once and reuse it with `atmcorlamb2_new_with_factor`.
+#[inline]
+pub fn aot_wavelength_factor(iband: usize, lambda: &[f64], eps: f64) -> Option<f64> {
+    if eps < 0.0 || iband >= lambda.len() {
+        return None;
+    }
     // C: static const float lambda_sf = 1/0.55; -- the division is done in
     // double and only the result is stored as float (1 ULP above the f32
     // division), which pow() then amplifies.
     let lambda_sf: f32 = (1.0f64 / 0.55f64) as f32;
+    // C: pow() uses double precision even though operands start as float.
+    // The float product (lambda * lambda_sf) is promoted to double for pow().
+    let base = (lambda[iband] as f32 * lambda_sf) as f64;
+    Some(base.powf(-eps))
+}
 
-    let mut mraot550nm: f32 = if eps < 0.0 || iband >= lambda.len() {
-        raot550nm as f32
-    } else {
-        // C: pow() uses double precision even though operands start as float.
-        // The float product (lambda * lambda_sf) is promoted to double for pow(),
-        // then the result (double) is multiplied with the float quotient (promoted
-        // to double), and the final result truncated back to float.
-        let base = (lambda[iband] as f32 * lambda_sf) as f64;
-        let power = base.powf(-eps);
-        ((raot550nm as f32 / normext_ib_0_3 as f32) as f64 * power) as f32
+/// `atmcorlamb2_new` with the wavelength scaling factor from
+/// `aot_wavelength_factor` passed in.
+#[inline]
+pub fn atmcorlamb2_new_with_factor(
+    coeff: &AtmCorrCoefficients,
+    tgo: f64,
+    raot550nm: f64,
+    normext_ib_0_3: f64,
+    rotoa: f64,
+    factor: Option<f64>,
+) -> f64 {
+    // C uses float throughout atmcorlamb2_new; match that precision.
+    // The pow() result (double) is multiplied with the float quotient (promoted
+    // to double), and the final result truncated back to float.
+    let mut mraot550nm: f32 = match factor {
+        None => raot550nm as f32,
+        Some(power) => ((raot550nm as f32 / normext_ib_0_3 as f32) as f64 * power) as f32,
     };
 
     if mraot550nm >= coeff.roatm_upper as f32 {
@@ -258,6 +282,85 @@ pub fn atmcorlamb2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `atmcorlamb2_new` as a single function, as reference for the split
+    /// into `aot_wavelength_factor` and `atmcorlamb2_new_with_factor`.
+    fn atmcorlamb2_new_reference(
+        coeff: &AtmCorrCoefficients,
+        tgo: f64,
+        iband: usize,
+        raot550nm: f64,
+        normext_ib_0_3: f64,
+        rotoa: f64,
+        lambda: &[f64],
+        eps: f64,
+    ) -> f64 {
+        // C uses float throughout atmcorlamb2_new; match that precision.
+        // C: static const float lambda_sf = 1/0.55; -- the division is done in
+        // double and only the result is stored as float (1 ULP above the f32
+        // division), which pow() then amplifies.
+        let lambda_sf: f32 = (1.0f64 / 0.55f64) as f32;
+
+        let mut mraot550nm: f32 = if eps < 0.0 || iband >= lambda.len() {
+            raot550nm as f32
+        } else {
+            // C: pow() uses double precision even though operands start as float.
+            // The float product (lambda * lambda_sf) is promoted to double for pow(),
+            // then the result (double) is multiplied with the float quotient (promoted
+            // to double), and the final result truncated back to float.
+            let base = (lambda[iband] as f32 * lambda_sf) as f64;
+            let power = base.powf(-eps);
+            ((raot550nm as f32 / normext_ib_0_3 as f32) as f64 * power) as f32
+        };
+
+        if mraot550nm >= coeff.roatm_upper as f32 {
+            mraot550nm = coeff.roatm_upper as f32;
+        }
+
+        // Evaluate cubic polynomials (eval_cubic already uses f32 internally)
+        let roatm = eval_cubic(&coeff.roatm_coef, mraot550nm as f64);
+        let ttatmg = eval_cubic(&coeff.ttatmg_coef, mraot550nm as f64);
+        let satm = eval_cubic(&coeff.satm_coef, mraot550nm as f64);
+
+        // Atmospheric correction — must match C's formula exactly:
+        //   *roslamb = rotoa - tgo*roatm;
+        //   *roslamb /= tgo*ttatmg + satm*(*roslamb);
+        // Note: C's atmcorlamb2_new uses a DIFFERENT formula from atmcorlamb2.
+        // The fast path multiplies by tgo instead of dividing.
+        let roslamb_f = rotoa as f32 - (tgo as f32) * (roatm as f32);
+        let result = roslamb_f / ((tgo as f32) * (ttatmg as f32) + (satm as f32) * roslamb_f);
+        result as f64
+    }
+
+    #[test]
+    fn test_atmcorlamb2_new_with_factor_matches_reference() {
+        let coeff = AtmCorrCoefficients {
+            roatm_upper: 3.0,
+            roatm_coef: [0.002, -0.01, 0.1, 0.01],
+            ttatmg_coef: [0.001, 0.02, -0.1, 0.9],
+            satm_coef: [-0.003, 0.01, 0.05, 0.01],
+        };
+        let lambda = &LAMBDA_SENTINEL;
+        for iband in 0..lambda.len() + 1 {
+            for &eps in &[-1.0, 0.0, 1.0, 1.4999, 1.5, 1.75, 2.5] {
+                let factor = aot_wavelength_factor(iband, lambda, eps);
+                for &raot in &[0.0, 0.01, 0.05, 0.3, 1.2, 5.0] {
+                    for &rotoa in &[-0.1, 0.0, 0.03, 0.2, 0.9] {
+                        let want = atmcorlamb2_new_reference(
+                            &coeff, 0.93, iband, raot, 0.87, rotoa, lambda, eps,
+                        );
+                        let got =
+                            atmcorlamb2_new_with_factor(&coeff, 0.93, raot, 0.87, rotoa, factor);
+                        assert_eq!(
+                            want.to_bits(),
+                            got.to_bits(),
+                            "band {iband}, eps {eps}, raot {raot}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_atmcorlamb2_new_low_aot() {

@@ -11,7 +11,10 @@ use crate::aerosol::{
     aero_avg_failed_sentinel, aerosol_interp, aerosol_interp_sentinel, fix_invalid_aerosols,
     ipflag_expand_failed_sentinel, subaeroret_new,
 };
-use crate::atmospheric::{atmcorlamb2, atmcorlamb2_new, AtmCorrCoefficients};
+use crate::atmospheric::{
+    aot_wavelength_factor, atmcorlamb2, atmcorlamb2_new, atmcorlamb2_new_with_factor,
+    AtmCorrCoefficients,
+};
 use crate::constants::*;
 use crate::gas_transmission::GasCoefficients;
 use crate::geometry::{utm_to_deg, utm_to_deg_gctp, SpaceDef};
@@ -1962,8 +1965,8 @@ pub fn compute_sentinel_surface_reflectance(
 
     // ── Step 8: Post-processing ──
     aerosol_interp_sentinel(aero_window, qaband, &mut ipflag, &mut taero, nlines, nsamps);
-    ipflag_expand_failed_sentinel(&mut ipflag, nlines, nsamps);
     pool.install(|| {
+        ipflag_expand_failed_sentinel(&mut ipflag, nlines, nsamps);
         aero_avg_failed_sentinel(qaband, &mut ipflag, &mut taero, &mut teps, nlines, nsamps)
     });
 
@@ -1990,6 +1993,11 @@ pub fn compute_sentinel_surface_reflectance(
             .zip(ipflag.par_chunks_mut(nsamps))
             .enumerate()
             .for_each(|(iline, (mut sr_row, ipflag_row))| {
+                // teps is constant across most of each aerosol window, so the
+                // per-band wavelength factors are kept until it changes.
+                let mut factor_eps: Option<f32> = None;
+                let mut factors: Vec<Option<f64>> = vec![None; nbands];
+
                 for isamp in 0..nsamps {
                     let pix = iline * nsamps + isamp;
                     if is_fill_pixel(qaband[pix]) {
@@ -1997,22 +2005,26 @@ pub fn compute_sentinel_surface_reflectance(
                     }
 
                     let raot = taero[pix] as f64;
-                    let eps = teps[pix] as f64;
+                    if factor_eps.map(f32::to_bits) != Some(teps[pix].to_bits()) {
+                        let eps = teps[pix] as f64;
+                        for (iband, f) in factors.iter_mut().enumerate() {
+                            *f = aot_wavelength_factor(iband, lambda, eps);
+                        }
+                        factor_eps = Some(teps[pix]);
+                    }
 
                     for iband in 0..nbands {
                         let val = if iband == DNS_BAND10 {
                             toa_bands[iband][(iline, isamp)] as f64
                         } else {
                             let rotoa = toa_bands[iband][(iline, isamp)] as f64;
-                            atmcorlamb2_new(
+                            atmcorlamb2_new_with_factor(
                                 &atm_coeff[iband],
                                 tgo_arr[iband],
-                                iband,
                                 raot,
                                 normext_p0a3[iband],
                                 rotoa,
-                                lambda,
-                                eps,
+                                factors[iband],
                             )
                             .clamp(MIN_VALID_REFL, MAX_VALID_REFL)
                         };
@@ -2050,21 +2062,21 @@ pub fn compute_sentinel_surface_reflectance(
 
     // Scale aerosol to int16
     let aero_mult_f32 = MULT_FACTOR_AERO as f32;
-    let aerosol = Array2::from_shape_fn((nlines, nsamps), |(i, j)| {
-        let pix = i * nsamps + j;
-        if is_fill_pixel(qaband[pix]) {
-            AERO_FILL
-        } else {
-            let tmpf = taero[pix] * aero_mult_f32;
-            tmpf.round().clamp(0.0, 5000.0) as i16
-        }
+    let mut aerosol_out = vec![AERO_FILL; npix];
+    pool.install(|| {
+        aerosol_out
+            .par_iter_mut()
+            .zip(taero.par_iter().zip(qaband.par_iter()))
+            .for_each(|(o, (&aero, &qa))| {
+                if !is_fill_pixel(qa) {
+                    *o = (aero * aero_mult_f32).round().clamp(0.0, 5000.0) as i16;
+                }
+            });
     });
+    let aerosol =
+        Array2::from_shape_vec((nlines, nsamps), aerosol_out).expect("aerosol size matches scene");
 
-    // Build QA output
-    let qa = Array2::from_shape_fn((nlines, nsamps), |(i, j)| {
-        let pix = i * nsamps + j;
-        ipflag[pix]
-    });
+    let qa = Array2::from_shape_vec((nlines, nsamps), ipflag).expect("ipflag size matches scene");
 
     SurfaceReflectanceResult {
         sr_bands,
